@@ -32,11 +32,11 @@ jobs:
         run: ./gradlew spotlessApply --stacktrace
 
       - name: Build release APK
-        run: ./gradlew :src:all:iwara:assembleRelease --stacktrace
+        run: ./gradlew :src:all:iwara:assembleRelease :src:all:pornhub:assembleRelease --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: iwara-extension
-          path: src/all/iwara/build/outputs/apk/release/*.apk
+          name: aniyomi-extensions
+          path: src/all/*/build/outputs/apk/release/*.apk
           if-no-files-found: error

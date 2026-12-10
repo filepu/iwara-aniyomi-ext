@@ -35,6 +35,7 @@ rootProject.name = "Yuzono-Anime"
  */
 // loadAllIndividualExtensions()
 loadIndividualExtension("all", "iwara")
+loadIndividualExtension("all", "pornhub")
 
 /**
  * ===================================== COMMON CONFIGURATION ======================================
