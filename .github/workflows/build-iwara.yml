@@ -32,7 +32,7 @@ jobs:
         run: ./gradlew spotlessApply --stacktrace
 
       - name: Build release APK
-        run: ./gradlew :src:all:iwara:assembleRelease :src:all:pornhub:assembleRelease :src:zh:hanime1:assembleRelease :src:zh:xiaoxintv:assembleRelease --stacktrace
+        run: ./gradlew :src:all:iwara:assembleRelease :src:all:pornhub:assembleRelease :src:all:rouvideo:assembleRelease :src:zh:hanime1:assembleRelease :src:zh:xiaoxintv:assembleRelease --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
