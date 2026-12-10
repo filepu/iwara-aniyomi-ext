@@ -6,9 +6,9 @@ plugins {
 
 yuzono {
     name = "RouVideo"
-    versionCode = 17
+    versionCode = 18
     contentWarning = ContentWarning.NSFW
-    libVersion = "14"
+    libVersion = "16"
 
     listOf("all", "zh", "en", "vi").forEach {
         source {
