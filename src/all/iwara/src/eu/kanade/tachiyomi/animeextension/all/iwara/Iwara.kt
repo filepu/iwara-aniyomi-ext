@@ -165,6 +165,13 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         ),
     )
 
+    // Unused: getHosterList / getVideoList are fully overridden for the API flow.
+    override fun hosterListParse(response: Response): List<Hoster> =
+        throw UnsupportedOperationException("Iwara uses a direct API flow")
+
+    override fun videoListParse(response: Response, hoster: Hoster): List<Video> =
+        throw UnsupportedOperationException("Iwara uses a direct API flow")
+
     override suspend fun getVideoList(hoster: Hoster): List<Video> {
         val videoId = hoster.hosterUrl.substringAfterLast('/')
         val detail = JSONObject(
