@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.animeextension.zh.hanime1
 
 import android.util.Log
 import androidx.preference.ListPreference
+import androidx.preference.SwitchPreferenceCompat
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
@@ -93,6 +94,26 @@ abstract class Hanime1 :
 
     override fun episodeListParse(response: Response): List<SEpisode> {
         val jsoup = response.useAsJsoup()
+
+        // `#playlist-scroll` is the site's "related / playlist" rail: it lists the uploader's other
+        // videos (and the whole series for bangumi), so using it here turned one video into a
+        // dozens-of-episodes entry. Default to a single episode for the current page.
+        if (preferences.getBoolean(PREF_KEY_SINGLE_VIDEO, true)) {
+            val title = jsoup.select("#shareBtn-title").text().takeIf { it.isNotBlank() }
+                ?: jsoup.select("meta[property=og:title]").attr("content").takeIf { it.isNotBlank() }
+                ?: ""
+            return listOf(
+                SEpisode.create().apply {
+                    setUrlWithoutDomain(response.request.url.toString())
+                    episode_number = 1f
+                    name = title
+                    date_upload = uploadDateFormat.tryParse(
+                        REGEX_UPLOAD_DATE.find(jsoup.select("#shareBtn-title + div").text())?.value,
+                    )
+                },
+            )
+        }
+
         val nodes = jsoup.select("#playlist-scroll").first()!!.select(">div")
         return nodes.mapIndexed { index, element ->
             SEpisode.create().apply {
@@ -324,6 +345,14 @@ abstract class Hanime1 :
                 },
             )
             addPreference(
+                SwitchPreferenceCompat(context).apply {
+                    key = PREF_KEY_SINGLE_VIDEO
+                    title = "只顯示當前影片"
+                    summary = "開：詳情頁只有這一部；關：把下方「相關影片/播放清單」也當成劇集列出來"
+                    setDefaultValue(true)
+                },
+            )
+            addPreference(
                 ListPreference(context).apply {
                     key = PREF_KEY_LANG
                     title = "設置首選語言"
@@ -349,6 +378,8 @@ abstract class Hanime1 :
     }
 
     companion object {
+        const val PREF_KEY_SINGLE_VIDEO = "PREF_KEY_SINGLE_VIDEO"
+
         const val PREF_KEY_VIDEO_QUALITY = "PREF_KEY_VIDEO_QUALITY"
         const val PREF_KEY_LANG = "PREF_KEY_LANG"
 
