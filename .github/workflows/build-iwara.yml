@@ -38,5 +38,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: aniyomi-extensions
-          path: src/all/*/build/outputs/apk/release/*.apk
+          path: src/*/*/build/outputs/apk/release/*.apk
           if-no-files-found: error
