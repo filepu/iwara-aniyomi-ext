@@ -71,13 +71,18 @@ abstract class Pornhub : AnimeHttpSource(), ConfigurableAnimeSource {
 
     override fun searchAnimeParse(response: Response): AnimesPage = parseList(response)
 
+    // Promoted cards are repeated on every result page, so remember what has already been
+    // shown and drop repeats instead of appending the same videos page after page.
+    private val seenViewKeys = HashSet<String>()
+
     private fun parseList(response: Response): AnimesPage {
         val document = response.useAsJsoup()
-        val seen = HashSet<String>()
+        val page = response.request.url.queryParameter("page")?.toIntOrNull() ?: 1
+        if (page <= 1) seenViewKeys.clear()
         val animes = ArrayList<SAnime>()
         document.select("a.linkVideoThumb").forEach { anchor ->
             val viewkey = viewKeyOf(anchor.attr("href"))
-            if (viewkey.isNullOrBlank() || !seen.add(viewkey)) return@forEach
+            if (viewkey.isNullOrBlank() || !seenViewKeys.add(viewkey)) return@forEach
             val img = anchor.selectFirst("img")
             animes.add(
                 SAnime.create().apply {

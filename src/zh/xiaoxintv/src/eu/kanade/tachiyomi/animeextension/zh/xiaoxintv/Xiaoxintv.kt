@@ -44,10 +44,19 @@ abstract class Xiaoxintv : AnimeHttpLegacySource() {
     // resolve them, so build absolute URLs and fall back to the placeholder src.
     private fun coverUrl(element: org.jsoup.nodes.Element?): String {
         if (element == null) return ""
-        return element.absUrl("data-original").ifEmpty { element.absUrl("src") }
+        return absoluteUrl(element.attr("data-original").ifBlank { element.attr("src") })
     }
 
     private fun coverUrl(elements: org.jsoup.select.Elements): String = coverUrl(elements.firstOrNull())
+
+    // The app does not resolve relative cover paths, so build the absolute URL by hand.
+    private fun absoluteUrl(raw: String): String = when {
+        raw.isBlank() -> ""
+        raw.startsWith("http://") || raw.startsWith("https://") -> raw
+        raw.startsWith("//") -> "https:$raw"
+        raw.startsWith("/") -> baseUrl + raw
+        else -> "$baseUrl/$raw"
+    }
 
     override fun animeDetailsParse(response: Response): SAnime {
         val document = response.asJsoup()

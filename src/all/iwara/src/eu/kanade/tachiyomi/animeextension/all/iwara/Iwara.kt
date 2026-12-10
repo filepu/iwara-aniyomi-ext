@@ -66,15 +66,14 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     override fun latestUpdatesParse(response: Response): AnimesPage = parseList(response)
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
-        val sort = (filters.find { it is SortFilter } as? SortFilter)
-            ?.let { SORT_VALUES.getOrNull(it.state) }
-            ?: SORT_VALUES[0]
-        val effectiveSort = if (query.isBlank()) {
-            if (sort == "relevance") "trending" else sort
-        } else {
-            sort
+        val sortIndex = (filters.find { it is SortFilter } as? SortFilter)?.state ?: 0
+        // Text search lives on a different endpoint; "/videos?query=" silently ignores the
+        // query and answers with the default catalogue, so it must never be used for search.
+        if (query.isNotBlank()) {
+            return GET(searchUrl(page, query, SEARCH_SORT_VALUES.getOrNull(sortIndex).orEmpty()), headers)
         }
-        return GET(listUrl(page, effectiveSort, query), headers)
+        val sort = SORT_VALUES.getOrNull(sortIndex) ?: SORT_VALUES[0]
+        return GET(listUrl(page, if (sort == "relevance") "trending" else sort, ""), headers)
     }
 
     override fun searchAnimeParse(response: Response): AnimesPage = parseList(response)
@@ -86,6 +85,18 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
             .addQueryParameter("sort", sort)
         if (query.isNotBlank()) {
             builder.addQueryParameter("query", query)
+        }
+        return builder.build().toString()
+    }
+
+    private fun searchUrl(page: Int, query: String, sort: String): String {
+        val builder = "$apiUrl/search".toHttpUrl().newBuilder()
+            .addQueryParameter("query", query)
+            .addQueryParameter("type", "videos")
+            .addQueryParameter("page", (page - 1).coerceAtLeast(0).toString())
+            .addQueryParameter("limit", PAGE_SIZE.toString())
+        if (sort.isNotBlank()) {
+            builder.addQueryParameter("sort", sort)
         }
         return builder.build().toString()
     }
@@ -310,6 +321,9 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         private const val X_VERSION_SALT = "mSvL05GfEmeEmsEYfGCnVpEjYgTJraJN"
 
         private val SORT_VALUES = arrayOf("relevance", "trending", "date", "popularity", "views", "likes")
+
+        // "/search" accepts a smaller set of sort keys than "/videos" (unknown keys 500/empty).
+        private val SEARCH_SORT_VALUES = arrayOf("", "date", "date", "views", "views", "likes")
         private val SORT_LABELS = arrayOf(
             "Relevance (搜索)",
             "Trending",
