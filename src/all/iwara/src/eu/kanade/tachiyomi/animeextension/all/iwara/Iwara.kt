@@ -30,17 +30,8 @@ import java.security.MessageDigest
 @Source
 abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
 
-    // ============================== Config ==============================
-
-    override val name = "Iwara"
-
-    override val lang = "all"
-
-    override val baseUrl = "https://www.iwara.tv"
-
+    // name / lang / baseUrl / versionId are generated from the source { } DSL block
     override val supportsLatest = true
-
-    override val versionId = 1
 
     private val apiUrl = "https://api.iwara.tv"
 
