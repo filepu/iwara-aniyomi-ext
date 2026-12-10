@@ -40,11 +40,17 @@ abstract class Xiaoxintv : AnimeHttpLegacySource() {
     private val json by injectLazy<Json>()
     private val preferences by getPreferencesLazy()
 
+    // Covers are relative lazyload paths ("/upload/poster/….webp"); the app cannot
+    // resolve them, so build absolute URLs and fall back to the placeholder src.
+    private fun coverUrl(element: org.jsoup.nodes.Element): String =
+        element.absUrl("data-original").ifEmpty { element.absUrl("src") }
+
     override fun animeDetailsParse(response: Response): SAnime {
         val document = response.asJsoup()
         return SAnime.create().apply {
-            thumbnail_url =
-                document.select(".myui-vodlist__thumb.picture img").attr("data-original")
+            thumbnail_url = document.selectFirst(".myui-vodlist__thumb.picture img")
+                ?.let { coverUrl(it) }
+                ?: ""
             url = document.select(".myui-vodlist__thumb.picture").attr("href")
             title = document.select(".myui-content__detail .title").text()
             author = document.selectFirst("p.data:contains(主演：)")?.text()
@@ -112,7 +118,7 @@ abstract class Xiaoxintv : AnimeHttpLegacySource() {
             SAnime.create().apply {
                 val thumbNode = it.select(".myui-vodlist__thumb")
                 url = thumbNode.attr("href")
-                thumbnail_url = thumbNode.attr("data-original")
+                thumbnail_url = coverUrl(thumbNode)
                 title = thumbNode.attr("title")
             }
         }
@@ -194,7 +200,7 @@ abstract class Xiaoxintv : AnimeHttpLegacySource() {
             SAnime.create().apply {
                 val thumbNode = it.select("a.myui-vodlist__thumb")
                 url = thumbNode.attr("href")
-                thumbnail_url = thumbNode.attr("data-original")
+                thumbnail_url = coverUrl(thumbNode)
                 title = thumbNode.attr("title")
             }
         }
