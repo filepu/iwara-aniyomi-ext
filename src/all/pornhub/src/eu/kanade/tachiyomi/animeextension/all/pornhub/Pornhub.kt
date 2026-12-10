@@ -109,11 +109,10 @@ abstract class Pornhub : AnimeHttpSource(), ConfigurableAnimeSource {
                 ?: "Pornhub video"
             description = document.selectFirst("meta[property=og:description]")?.attr("content")
             thumbnail_url = document.selectFirst("meta[property=og:image]")?.attr("content")
-            genre = document.select("a[href*=\"/video?c=\"]").map { it.text() }
-                .filter { it.isNotBlank() }
-                .distinct()
-                .joinToString()
-                .ifBlank { null }
+            // `.from` is the single "From: <uploader>" block of the current video.
+            // `.videoUploaderBlock` also appears on every related-video card, so don't use it.
+            author = document.selectFirst("div.from .usernameWrap a")?.text()?.trim()?.ifBlank { null }
+            genre = tagNames(document)
             status = SAnime.COMPLETED
         }
     }
@@ -290,6 +289,20 @@ abstract class Pornhub : AnimeHttpSource(), ConfigurableAnimeSource {
 
     // ============================== Helpers ==============================
 
+    /**
+     * Tags live in `div.tagsWrapper`, categories in `div.categoriesWrapper`. Matching every
+     * `a[href*="/video?c="]` also picks up the nav menu and the "related categories" chips whose
+     * text carries a "50,413 Videos" suffix, so stay inside the video info rows and strip counts.
+     */
+    private fun tagNames(document: org.jsoup.nodes.Document): String? {
+        val names = document.select("div.categoriesWrapper a, div.tagsWrapper a")
+            .map { it.text().trim() }
+            .map { it.replace(COUNT_SUFFIX, "").trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+        return names.takeIf { it.isNotEmpty() }?.joinToString(", ")
+    }
+
     private fun viewKeyOf(url: String): String? = runCatching {
         Regex("viewkey=([A-Za-z0-9]+)").find(url)?.groupValues?.get(1)
     }.getOrNull()
@@ -338,6 +351,8 @@ abstract class Pornhub : AnimeHttpSource(), ConfigurableAnimeSource {
     }
 
     companion object {
+        private val COUNT_SUFFIX = Regex("""\s*[\d,.]+\s*Videos?\s*$""", RegexOption.IGNORE_CASE)
+
         private const val AGE_COOKIES =
             "age_verified=1; accessAgeDisclaimerPH=1; accessAgeDisclaimerUK=1; accessPH=1; platform=pc"
 

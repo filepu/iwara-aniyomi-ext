@@ -106,6 +106,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         thumbnail_url = thumbnailUrl()
         description = optStringOrNull("body")
         genre = tagList()
+        author = optJSONObject("user")?.optString("name")?.ifBlank { null }
         status = SAnime.COMPLETED
     }
 
@@ -121,6 +122,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
             title = data.optStringOrNull("title") ?: "Iwara video"
             description = data.optStringOrNull("body")
             genre = data.tagList()
+            author = data.optJSONObject("user")?.optString("name")?.ifBlank { null }
             thumbnail_url = data.thumbnailUrl()
             status = SAnime.COMPLETED
         }
@@ -270,9 +272,18 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     private fun JSONObject.optStringOrNull(key: String): String? =
         if (!has(key) || isNull(key)) null else optString(key).ifBlank { null }
 
+    /**
+     * `thumbnail-00.jpg` is a 220x160 crop, which looks blurry on a phone. The image service
+     * also exposes the full-size frame (or the uploader's custom cover) under `/image/original/`.
+     */
     private fun JSONObject.thumbnailUrl(): String? {
-        val id = optJSONObject("file")?.optString("id").orEmpty()
-        return if (id.isBlank()) null else "https://files.iwara.tv/image/thumbnail/$id/thumbnail-00.jpg"
+        val custom = optJSONObject("customThumbnail")?.optString("id").orEmpty()
+        val id = custom.ifBlank { optJSONObject("file")?.optString("id").orEmpty() }
+        return if (id.isBlank()) {
+            null
+        } else {
+            "https://files.iwara.tv/image/original/$id/thumbnail-00.jpg"
+        }
     }
 
     private fun JSONObject.tagList(): String? {
