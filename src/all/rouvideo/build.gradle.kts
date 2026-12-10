@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "RouVideo"
-    versionCode = 16
+    versionCode = 17
     contentWarning = ContentWarning.NSFW
     libVersion = "14"
 
@@ -14,7 +14,7 @@ yuzono {
         source {
             name = "肉視頻"
             lang = it
-            baseUrl = "https://rou.video/home"
+            baseUrl = "https://rou.video"
         }
     }
 
@@ -23,9 +23,4 @@ yuzono {
         path("/t/.*")
         path("/v/.*")
     }
-}
-
-dependencies {
-    implementation(project(":lib:playlistutils"))
-    implementation(project(":lib:i18n"))
 }
