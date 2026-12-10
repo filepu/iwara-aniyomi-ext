@@ -206,7 +206,7 @@ abstract class Xiaoxintv : AnimeHttpLegacySource() {
         val searchUrl = baseUrl.toHttpUrl().newBuilder()
             .addPathSegments("index.php/vod/search")
         if (page > 1) {
-            searchUrl.addPathSegments("page/$page/wd/$query")
+            searchUrl.addPathSegments("page/$page/wd/$query.html")
         } else {
             searchUrl.addQueryParameter("wd", query)
         }
@@ -217,7 +217,6 @@ abstract class Xiaoxintv : AnimeHttpLegacySource() {
         if (query.isNotBlank()) {
             return keywordQuery(page, query)
         }
-        val searchUrl = baseUrl.toHttpUrl().newBuilder().addPathSegments("index.php/vod/show")
         val filterPath = filters.flatMap {
             if (it is GroupFilter) {
                 it.state
@@ -225,15 +224,22 @@ abstract class Xiaoxintv : AnimeHttpLegacySource() {
                 listOf(it)
             }
         }.filterIsInstance<PathFilter>().map { it.selected }.toPath()
-        if (filterPath.isEmpty()) {
-            searchUrl.addPathSegments(majorSearchTypeSet[0].toPath().removePrefix("/"))
-        } else {
-            searchUrl.addPathSegments(filterPath)
+        // The site now only serves "/index.php/vod/show/….html" pages; without the
+        // ".html" suffix every list request answers 404.
+        val path = buildString {
+            append("index.php/vod/show")
+            append('/')
+            if (filterPath.isEmpty()) {
+                append(majorSearchTypeSet[0].toPath().removePrefix("/"))
+            } else {
+                append(filterPath)
+            }
+            if (page > 1) {
+                append("/page/").append(page)
+            }
+            append(".html")
         }
-        if (page > 1) {
-            searchUrl.addPathSegments("page/$page")
-        }
-        return GET(searchUrl.build())
+        return GET(baseUrl.toHttpUrl().newBuilder().addPathSegments(path).build())
     }
 
     private fun List<SearchBean>.toFilter(name: String): PathFilter? {

@@ -37,6 +37,7 @@ rootProject.name = "Yuzono-Anime"
 loadIndividualExtension("all", "iwara")
 loadIndividualExtension("all", "pornhub")
 loadIndividualExtension("zh", "hanime1")
+loadIndividualExtension("zh", "xiaoxintv")
 
 /**
  * ===================================== COMMON CONFIGURATION ======================================
