@@ -42,8 +42,12 @@ abstract class Xiaoxintv : AnimeHttpLegacySource() {
 
     // Covers are relative lazyload paths ("/upload/poster/….webp"); the app cannot
     // resolve them, so build absolute URLs and fall back to the placeholder src.
-    private fun coverUrl(element: org.jsoup.nodes.Element): String =
-        element.absUrl("data-original").ifEmpty { element.absUrl("src") }
+    private fun coverUrl(element: org.jsoup.nodes.Element?): String {
+        if (element == null) return ""
+        return element.absUrl("data-original").ifEmpty { element.absUrl("src") }
+    }
+
+    private fun coverUrl(elements: org.jsoup.select.Elements): String = coverUrl(elements.firstOrNull())
 
     override fun animeDetailsParse(response: Response): SAnime {
         val document = response.asJsoup()
