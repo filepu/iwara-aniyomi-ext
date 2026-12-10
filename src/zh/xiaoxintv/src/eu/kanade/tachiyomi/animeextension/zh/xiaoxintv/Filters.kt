@@ -172,13 +172,14 @@ private fun findDefaultSearchFilterConfig(majorTypeId: String): SearchFilterConf
 
 private fun genFilterConfigKey(majorTypeId: String): String = PREF_KEY_FILTER_CONFIG_PREFIX + "_$majorTypeId"
 
+// Category ids as published by the site's current navigation
+// (/index.php/vod/type/id/N.html). Other ids answer 404.
 internal val defaultMajorSearchTypeSet = arrayOf(
-    SearchType("动漫", 5),
-    SearchType("电影", 7),
-    SearchType("电视剧", 6),
+    SearchType("动漫", 4),
+    SearchType("电影", 1),
+    SearchType("电视剧", 2),
     SearchType("综艺", 3),
     SearchType("纪录片", 21),
-    SearchType("短剧", 64),
 )
 
 internal val defaultSortTypeSet =
