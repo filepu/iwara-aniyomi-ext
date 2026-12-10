@@ -32,7 +32,7 @@ jobs:
         run: ./gradlew spotlessApply --stacktrace
 
       - name: Build release APK
-        run: ./gradlew :src:all:iwara:assembleRelease :src:all:pornhub:assembleRelease --stacktrace
+        run: ./gradlew :src:all:iwara:assembleRelease :src:all:pornhub:assembleRelease :src:en:hanime:assembleRelease --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

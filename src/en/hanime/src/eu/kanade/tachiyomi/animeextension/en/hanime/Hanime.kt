@@ -18,6 +18,7 @@ import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.await
 import keiyoushi.annotation.Source
 import keiyoushi.utils.addListPreference
+import keiyoushi.utils.addSwitchPreference
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelFlatMap
 import keiyoushi.utils.parseAs
@@ -540,8 +541,18 @@ abstract class Hanime :
      * search dataset by grouping videos that share the same series title.
      */
     override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        val hits = fetchSearchHits()
         val slug = extractSlugFromUrl(anime.url)
+
+        // Default: this entry is a single video. Grouping by normalised title would merge every
+        // catalogue entry that shares that title (same brand/series), which shows up as "all works
+        // by this author" in the episode list.
+        if (preferences.getBoolean(PREF_SINGLE_VIDEO_KEY, PREF_SINGLE_VIDEO_DEFAULT)) {
+            val hits = runCatching { fetchSearchHits() }.getOrDefault(emptyList())
+            val rawTitle = hits.firstOrNull { it.slug == slug }?.name?.trim()
+            return listOf(singleEpisode(slug, rawTitle?.ifBlank { null } ?: anime.title))
+        }
+
+        val hits = fetchSearchHits()
         val current = hits.firstOrNull { it.slug == slug }
             ?: return listOf(singleEpisode(slug, anime.title))
 
@@ -914,6 +925,9 @@ abstract class Hanime :
         private const val PREF_CACHE_TTL_DEFAULT = "10"
         private val CACHE_TTL_LIST = arrayOf("1", "5", "10", "30")
 
+        private const val PREF_SINGLE_VIDEO_KEY = "single_video_only"
+        private const val PREF_SINGLE_VIDEO_DEFAULT = true
+
         private const val PREF_EP_TITLE_FORMAT_KEY = "episode_title_format"
         private val EP_TITLE_FORMAT_ENTRIES = listOf("Clean (Episode N)", "Full (Series Name N)")
         private val EP_TITLE_FORMAT_LIST = listOf("clean", "full")
@@ -998,6 +1012,15 @@ abstract class Hanime :
             entryValues = CACHE_TTL_LIST.toList(),
             default = PREF_CACHE_TTL_DEFAULT,
             summary = "%s",
+        )
+
+        // Single video vs. series grouping
+        screen.addSwitchPreference(
+            key = PREF_SINGLE_VIDEO_KEY,
+            default = PREF_SINGLE_VIDEO_DEFAULT,
+            title = "Only show the current video",
+            summary = "On: the entry has a single episode. Off: merge every catalogue entry that " +
+                "shares the same normalised title (series behaviour, may show a brand's whole catalogue).",
         )
 
         // Episode Title Format
