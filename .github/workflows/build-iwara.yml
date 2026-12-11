@@ -35,7 +35,7 @@ jobs:
         run: ./gradlew :src:all:iwara:assembleRelease :src:all:pornhub:assembleRelease :src:all:rouvideo:assembleRelease :src:zh:hanime1:assembleRelease :src:zh:xiaoxintv:assembleRelease --stacktrace
 
       - name: Upload APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aniyomi-extensions
           path: |
