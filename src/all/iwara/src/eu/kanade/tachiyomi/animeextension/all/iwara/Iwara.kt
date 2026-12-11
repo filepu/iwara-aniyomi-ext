@@ -26,6 +26,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 
 @Source
 abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
@@ -36,6 +41,9 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     private val apiUrl = "https://api.iwara.tv"
 
     private val preferences by getPreferencesLazy()
+
+    // The user index is queried on every search page; the answer only changes when the query does.
+    private val userSearchCache = ConcurrentHashMap<String, String>()
 
     // api.iwara.tv sits behind a Cloudflare managed challenge, which answers
     // non-browser TLS fingerprints with the "Just a moment..." page. The
@@ -90,41 +98,33 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         val query = url.queryParameter("query").orEmpty()
 
         if (url.queryParameter("type") == "users") {
+            // Explicit author search: the user index is the entry point, then its channel.
             val page = url.queryParameter(MARKER_PAGE)?.toIntOrNull() ?: 1
-            val user = pickUser(JSONObject(response.bodyString()), query, allowFallback = true)
-            return user?.let { authorVideosPage(it, page) } ?: AnimesPage(emptyList(), false)
+            val users = JSONObject(response.bodyString()).optJSONArray("results") ?: JSONArray()
+            return firstAuthorPage(users, query, page)
         }
 
         val result = parseList(response)
         val target = url.queryParameter(MARKER_TARGET)?.toIntOrNull() ?: TARGET_AUTO
         if (target == TARGET_VIDEO_ONLY) return result
 
-        // A creator name is usually unique: an exact username match means the query *is* that
-        // uploader, so their channel goes on top and the keyword hits follow. Names that only
-        // match an uploader's display name are weaker evidence, so those are used only when the
-        // keyword index returns nothing at all, which is what an author name normally does.
         val requestedPage = (url.queryParameter("page")?.toIntOrNull() ?: 0) + 1
-        val users = client.newCall(GET(userSearchUrl(requestedPage, query), headers)).execute().use { probe ->
-            if (!probe.isSuccessful) {
-                JSONArray()
-            } else {
-                JSONObject(probe.bodyString()).optJSONArray("results") ?: JSONArray()
-            }
-        }
-        val byUsername = findUser(users, query, usernameOnly = true)
-        if (byUsername != null) {
-            val channel = authorVideosPage(byUsername, requestedPage)
-            if (channel.animes.isNotEmpty()) {
-                val seen = channel.animes.mapTo(HashSet()) { it.url }
-                val merged = channel.animes + result.animes.filterNot { it.url in seen }
-                return AnimesPage(merged, channel.hasNextPage || result.hasNextPage)
-            }
-        }
-        if (result.animes.isEmpty()) {
-            findUser(users, query, usernameOnly = false)
-                ?.let { return authorVideosPage(it, requestedPage) }
-        }
-        return result
+        val users = fetchUsers(query)
+        if (users.length() == 0) return result
+
+        // An exact username match means the query *is* that uploader, so the channel is listed
+        // on top and the keyword hits follow. Display names are not unique on Iwara, so a name
+        // match is only trusted when exactly one of the accounts actually has uploads.
+        val userId = findUser(users, query, usernameOnly = true)?.optString("id")
+            ?.ifBlank { null }
+            ?: uniqueUploaderId(users, query, requestedPage)
+        if (userId == null) return result
+
+        val channel = authorVideosPage(userId, requestedPage)
+        if (channel.animes.isEmpty()) return result
+        val seen = channel.animes.mapTo(HashSet()) { it.url }
+        val merged = channel.animes + result.animes.filterNot { it.url in seen }
+        return AnimesPage(merged, channel.hasNextPage || result.hasNextPage)
     }
 
     private fun listUrl(page: Int, sort: String, query: String): String {
@@ -161,14 +161,26 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
             .build()
             .toString()
 
-    /**
-     * Picks the uploader the query is about. Exact name/username matches win; with
-     * [allowFallback] the first result is used when nothing matches (explicit author search).
-     */
-    private fun pickUser(root: JSONObject, query: String, allowFallback: Boolean): JSONObject? {
-        val users = root.optJSONArray("results") ?: return null
-        findUser(users, query, usernameOnly = false)?.let { return it }
-        return if (allowFallback) users.optJSONObject(0) else null
+    private fun fetchUsers(query: String): JSONArray {
+        val cached = userSearchCache[query]
+        if (cached != null) return JSONArray(cached)
+        val request = GET(userSearchUrl(1, query), headers)
+        val body = client.newCall(request).execute().use { probe ->
+            if (probe.isSuccessful) probe.bodyString() else "{}"
+        }
+        val users = JSONObject(body).optJSONArray("results") ?: JSONArray()
+        userSearchCache[query] = users.toString()
+        return users
+    }
+
+    /** Display-name matches for [query]; Iwara lets several accounts share one name. */
+    private fun nameMatches(users: JSONArray, query: String): List<JSONObject> {
+        val matches = ArrayList<JSONObject>()
+        for (i in 0 until users.length()) {
+            val user = users.optJSONObject(i) ?: continue
+            if (user.optString("name").equals(query, true)) matches.add(user)
+        }
+        return matches
     }
 
     private fun findUser(users: JSONArray, query: String, usernameOnly: Boolean): JSONObject? {
@@ -180,9 +192,42 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         return null
     }
 
+    /**
+     * Resolves an author name to a single account. A name shared by several uploaders is
+     * ambiguous and must not hijack the keyword results, so it only wins when one account has
+     * uploads and the others have none.
+     */
+    private fun uniqueUploaderId(users: JSONArray, query: String, page: Int): String? {
+        var only: String? = null
+        for (candidate in nameMatches(users, query).take(MAX_AUTHOR_PROBES)) {
+            val id = candidate.optString("id")
+            if (id.isBlank()) continue
+            if (authorVideosPage(id, page).animes.isEmpty()) continue
+            if (only != null) return null
+            only = id
+        }
+        return only
+    }
+
+    /** Explicit author search: the first account of the query that actually has uploads. */
+    private fun firstAuthorPage(users: JSONArray, query: String, page: Int): AnimesPage {
+        val candidates = ArrayList<JSONObject>()
+        findUser(users, query, usernameOnly = true)?.let { candidates.add(it) }
+        candidates.addAll(nameMatches(users, query))
+        for (i in 0 until users.length()) {
+            users.optJSONObject(i)?.let { if (it !in candidates) candidates.add(it) }
+        }
+        for (candidate in candidates.take(MAX_AUTHOR_PROBES)) {
+            val id = candidate.optString("id")
+            if (id.isBlank()) continue
+            val channel = authorVideosPage(id, page)
+            if (channel.animes.isNotEmpty()) return channel
+        }
+        return AnimesPage(emptyList(), false)
+    }
+
     /** Pages one uploader's videos; the API filters by user id, not by username. */
-    private fun authorVideosPage(user: JSONObject, page: Int): AnimesPage {
-        val userId = user.optString("id")
+    private fun authorVideosPage(userId: String, page: Int): AnimesPage {
         if (userId.isBlank()) return AnimesPage(emptyList(), false)
         val url = "$apiUrl/videos".toHttpUrl().newBuilder()
             .addQueryParameter("user", userId)
@@ -231,15 +276,66 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
 
     override fun animeDetailsParse(response: Response): SAnime {
         val data = JSONObject(response.bodyString())
+        if (!data.has("id")) {
+            throw Exception("Iwara: 视频不可见（私密、已删除或需要登录）")
+        }
         return SAnime.create().apply {
             url = "/video/${data.optString("id")}"
             title = data.optStringOrNull("title") ?: "Iwara video"
-            description = data.optStringOrNull("body")
+            description = data.buildDescription()
             genre = data.tagList()
             author = data.optJSONObject("user")?.optString("name")?.ifBlank { null }
+            artist = data.optJSONObject("user")?.optString("username")?.ifBlank { null }
             thumbnail_url = data.thumbnailUrl()
             status = SAnime.COMPLETED
         }
+    }
+
+    /** The API dates everything in ISO-8601 UTC; the details page shows it as a plain date. */
+    private fun JSONObject.buildDescription(): String {
+        val body = optStringOrNull("body").orEmpty()
+        val user = optJSONObject("user")
+        val meta = ArrayList<String>()
+        user?.optString("name")?.ifBlank { null }?.let { name ->
+            val handle = user.optString("username")
+            meta.add(if (handle.isBlank() || handle == name) "作者：$name" else "作者：$name (@$handle)")
+        }
+        formatDate(optString("createdAt"))?.let { meta.add("发布：$it") }
+        val views = optInt("numViews", -1)
+        val likes = optInt("numLikes", -1)
+        if (views >= 0) {
+            meta.add(
+                buildString {
+                    append("播放：")
+                    append(String.format(Locale.US, "%,d", views))
+                    if (likes >= 0) {
+                        append(" · 喜欢：")
+                        append(String.format(Locale.US, "%,d", likes))
+                    }
+                },
+            )
+        }
+        optStringOrNull("rating")?.let { meta.add("分级：$it") }
+        if (optBoolean("unlisted")) meta.add("状态：不公开（unlisted）")
+        return (listOf(body).filter { it.isNotBlank() } + meta.joinToString("\n"))
+            .joinToString("\n\n")
+    }
+
+    private fun parseDate(iso: String?): Long? {
+        if (iso.isNullOrBlank()) return null
+        return try {
+            val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+            format.timeZone = TimeZone.getTimeZone("UTC")
+            format.parse(iso)?.time
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun formatDate(iso: String?): String? = parseDate(iso)?.let {
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date(it))
     }
 
     // ============================== Episodes ==============================
@@ -247,13 +343,19 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     override fun episodeListRequest(anime: SAnime): Request = animeDetailsRequest(anime)
 
     override fun episodeListParse(response: Response): List<SEpisode> {
-        val id = response.request.url.pathSegments.lastOrNull() ?: return emptyList()
+        val data = JSONObject(response.bodyString())
+        val id = data.optString("id").ifBlank {
+            response.request.url.pathSegments.lastOrNull().orEmpty()
+        }
+        if (id.isBlank()) return emptyList()
+        // Feed the real upload time, otherwise the app shows "today" for every video.
+        val uploaded = parseDate(data.optString("createdAt")) ?: 0L
         return listOf(
             SEpisode.create().apply {
                 url = "/video/$id"
                 name = "Video"
                 episode_number = 1f
-                date_upload = System.currentTimeMillis()
+                date_upload = uploaded
             },
         )
     }
@@ -427,6 +529,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     companion object {
         private const val PAGE_SIZE = 32
         private const val USER_LIMIT = 10
+        private const val MAX_AUTHOR_PROBES = 6
         private const val X_VERSION_SALT = "mSvL05GfEmeEmsEYfGCnVpEjYgTJraJN"
 
         // Markers carried on our own requests so the parse step knows which index answered.
