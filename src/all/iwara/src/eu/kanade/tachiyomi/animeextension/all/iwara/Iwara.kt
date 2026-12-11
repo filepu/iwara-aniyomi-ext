@@ -96,21 +96,35 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         }
 
         val result = parseList(response)
-        if (result.animes.isNotEmpty()) return result
-        if (url.queryParameter(MARKER_TARGET) != TARGET_AUTO.toString()) return result
+        val target = url.queryParameter(MARKER_TARGET)?.toIntOrNull() ?: TARGET_AUTO
+        if (target == TARGET_VIDEO_ONLY) return result
 
-        // A creator name almost never shows up in a title or a tag. When the keyword index has
-        // nothing to say, ask the user index as well, so typing an author's name opens their
-        // channel instead of an empty screen. Exact matches only, to keep keyword search honest.
+        // A creator name is usually unique: an exact username match means the query *is* that
+        // uploader, so their channel goes on top and the keyword hits follow. Names that only
+        // match an uploader's display name are weaker evidence, so those are used only when the
+        // keyword index returns nothing at all, which is what an author name normally does.
         val requestedPage = (url.queryParameter("page")?.toIntOrNull() ?: 0) + 1
-        val user = client.newCall(GET(userSearchUrl(requestedPage, query), headers)).execute().use { probe ->
+        val users = client.newCall(GET(userSearchUrl(requestedPage, query), headers)).execute().use { probe ->
             if (!probe.isSuccessful) {
-                null
+                JSONArray()
             } else {
-                pickUser(JSONObject(probe.bodyString()), query, allowFallback = false)
+                JSONObject(probe.bodyString()).optJSONArray("results") ?: JSONArray()
             }
         }
-        return user?.let { authorVideosPage(it, requestedPage) } ?: result
+        val byUsername = findUser(users, query, usernameOnly = true)
+        if (byUsername != null) {
+            val channel = authorVideosPage(byUsername, requestedPage)
+            if (channel.animes.isNotEmpty()) {
+                val seen = channel.animes.mapTo(HashSet()) { it.url }
+                val merged = channel.animes + result.animes.filterNot { it.url in seen }
+                return AnimesPage(merged, channel.hasNextPage || result.hasNextPage)
+            }
+        }
+        if (result.animes.isEmpty()) {
+            findUser(users, query, usernameOnly = false)
+                ?.let { return authorVideosPage(it, requestedPage) }
+        }
+        return result
     }
 
     private fun listUrl(page: Int, sort: String, query: String): String {
@@ -152,16 +166,18 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
      * [allowFallback] the first result is used when nothing matches (explicit author search).
      */
     private fun pickUser(root: JSONObject, query: String, allowFallback: Boolean): JSONObject? {
-        val results = root.optJSONArray("results") ?: return null
-        var fallback: JSONObject? = null
-        for (i in 0 until results.length()) {
-            val user = results.optJSONObject(i) ?: continue
-            if (fallback == null) fallback = user
-            val username = user.optString("username")
-            val name = user.optString("name")
-            if (username.equals(query, true) || name.equals(query, true)) return user
+        val users = root.optJSONArray("results") ?: return null
+        findUser(users, query, usernameOnly = false)?.let { return it }
+        return if (allowFallback) users.optJSONObject(0) else null
+    }
+
+    private fun findUser(users: JSONArray, query: String, usernameOnly: Boolean): JSONObject? {
+        for (i in 0 until users.length()) {
+            val user = users.optJSONObject(i) ?: continue
+            if (user.optString("username").equals(query, true)) return user
+            if (!usernameOnly && user.optString("name").equals(query, true)) return user
         }
-        return if (allowFallback) fallback else null
+        return null
     }
 
     /** Pages one uploader's videos; the API filters by user id, not by username. */
@@ -417,6 +433,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         private const val MARKER_TARGET = "__target"
         private const val MARKER_PAGE = "__page"
         private const val TARGET_AUTO = 0
+        private const val TARGET_VIDEO_ONLY = 1
         private const val TARGET_AUTHOR = 2
         private val TARGET_LABELS = arrayOf(
             "自动（视频为空时按作者）",
