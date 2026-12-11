@@ -38,5 +38,63 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: aniyomi-extensions
-          path: src/*/*/build/outputs/apk/release/*.apk
+          path: |
+            src/*/*/build/outputs/apk/release/*.apk
+            src/*/*/build/keiyoushi-source-info.json
           if-no-files-found: error
+
+  publish:
+    name: Publish extension store
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          path: src
+
+      - name: Download APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: aniyomi-extensions
+          path: apk-artifacts
+
+      - name: Install Android build-tools
+        run: |
+          SDKMANAGER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "build-tools;37.0.0" > /dev/null || true
+
+      - name: Checkout store branch
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          REMOTE="https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          echo "remote=$REMOTE" > /dev/null
+          if git ls-remote --exit-code --heads "$REMOTE" repo > /dev/null 2>&1; then
+            git clone --depth 1 --branch repo "$REMOTE" store
+          else
+            git init store
+          fi
+
+      - name: Build store index
+        env:
+          STORE_APK_ARTIFACTS: ${{ github.workspace }}/apk-artifacts
+        run: python3 src/.github/scripts/publish-store.py store
+
+      - name: Push store
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd store
+          git add -A
+          if git diff --cached --quiet; then
+            echo "store unchanged"
+          else
+            git commit -m "Publish store $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:repo
+          fi
