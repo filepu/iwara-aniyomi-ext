@@ -28,10 +28,21 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
 
+      - name: Set up signing key
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          echo "$SIGNING_KEY" | base64 -d > signingkey.jks
+          chmod 600 signingkey.jks
+
       - name: Apply code formatting
         run: ./gradlew spotlessApply --stacktrace
 
       - name: Build release APK
+        env:
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew :src:all:iwara:assembleRelease :src:all:pornhub:assembleRelease :src:all:rouvideo:assembleRelease :src:zh:hanime1:assembleRelease :src:zh:xiaoxintv:assembleRelease --stacktrace
 
       - name: Upload APK

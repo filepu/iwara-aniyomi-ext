@@ -12,3 +12,6 @@ gen
 generated-src/
 .kotlin
 *.jks
+
+# build-time signing keystore
+signingkey.jks
