@@ -70,13 +70,48 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         // Text search lives on a different endpoint; "/videos?query=" silently ignores the
         // query and answers with the default catalogue, so it must never be used for search.
         if (query.isNotBlank()) {
-            return GET(searchUrl(page, query, SEARCH_SORT_VALUES.getOrNull(sortIndex).orEmpty()), headers)
+            val target = (filters.find { it is TargetFilter } as? TargetFilter)?.state ?: TARGET_AUTO
+            if (target == TARGET_AUTHOR) {
+                // Only the user index knows uploader names; the video index matches titles and
+                // tags, so an author name would always answer with an empty list.
+                return GET(userSearchUrl(page, query), headers)
+            }
+            return GET(
+                searchUrl(page, query, SEARCH_SORT_VALUES.getOrNull(sortIndex).orEmpty(), target),
+                headers,
+            )
         }
         val sort = SORT_VALUES.getOrNull(sortIndex) ?: SORT_VALUES[0]
         return GET(listUrl(page, if (sort == "relevance") "trending" else sort, ""), headers)
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage = parseList(response)
+    override fun searchAnimeParse(response: Response): AnimesPage {
+        val url = response.request.url
+        val query = url.queryParameter("query").orEmpty()
+
+        if (url.queryParameter("type") == "users") {
+            val page = url.queryParameter(MARKER_PAGE)?.toIntOrNull() ?: 1
+            val user = pickUser(JSONObject(response.bodyString()), query, allowFallback = true)
+            return user?.let { authorVideosPage(it, page) } ?: AnimesPage(emptyList(), false)
+        }
+
+        val result = parseList(response)
+        if (result.animes.isNotEmpty()) return result
+        if (url.queryParameter(MARKER_TARGET) != TARGET_AUTO.toString()) return result
+
+        // A creator name almost never shows up in a title or a tag. When the keyword index has
+        // nothing to say, ask the user index as well, so typing an author's name opens their
+        // channel instead of an empty screen. Exact matches only, to keep keyword search honest.
+        val requestedPage = (url.queryParameter("page")?.toIntOrNull() ?: 0) + 1
+        val user = client.newCall(GET(userSearchUrl(requestedPage, query), headers)).execute().use { probe ->
+            if (!probe.isSuccessful) {
+                null
+            } else {
+                pickUser(JSONObject(probe.bodyString()), query, allowFallback = false)
+            }
+        }
+        return user?.let { authorVideosPage(it, requestedPage) } ?: result
+    }
 
     private fun listUrl(page: Int, sort: String, query: String): String {
         val builder = "$apiUrl/videos".toHttpUrl().newBuilder()
@@ -89,16 +124,68 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         return builder.build().toString()
     }
 
-    private fun searchUrl(page: Int, query: String, sort: String): String {
+    private fun searchUrl(page: Int, query: String, sort: String, target: Int): String {
         val builder = "$apiUrl/search".toHttpUrl().newBuilder()
             .addQueryParameter("query", query)
             .addQueryParameter("type", "videos")
             .addQueryParameter("page", (page - 1).coerceAtLeast(0).toString())
             .addQueryParameter("limit", PAGE_SIZE.toString())
+            .addQueryParameter(MARKER_TARGET, target.toString())
         if (sort.isNotBlank()) {
             builder.addQueryParameter("sort", sort)
         }
         return builder.build().toString()
+    }
+
+    private fun userSearchUrl(page: Int, query: String): String =
+        "$apiUrl/search".toHttpUrl().newBuilder()
+            .addQueryParameter("query", query)
+            .addQueryParameter("type", "users")
+            .addQueryParameter("page", "0")
+            .addQueryParameter("limit", USER_LIMIT.toString())
+            .addQueryParameter(MARKER_PAGE, page.toString())
+            .build()
+            .toString()
+
+    /**
+     * Picks the uploader the query is about. Exact name/username matches win; with
+     * [allowFallback] the first result is used when nothing matches (explicit author search).
+     */
+    private fun pickUser(root: JSONObject, query: String, allowFallback: Boolean): JSONObject? {
+        val results = root.optJSONArray("results") ?: return null
+        var fallback: JSONObject? = null
+        for (i in 0 until results.length()) {
+            val user = results.optJSONObject(i) ?: continue
+            if (fallback == null) fallback = user
+            val username = user.optString("username")
+            val name = user.optString("name")
+            if (username.equals(query, true) || name.equals(query, true)) return user
+        }
+        return if (allowFallback) fallback else null
+    }
+
+    /** Pages one uploader's videos; the API filters by user id, not by username. */
+    private fun authorVideosPage(user: JSONObject, page: Int): AnimesPage {
+        val userId = user.optString("id")
+        if (userId.isBlank()) return AnimesPage(emptyList(), false)
+        val url = "$apiUrl/videos".toHttpUrl().newBuilder()
+            .addQueryParameter("user", userId)
+            .addQueryParameter("page", (page - 1).coerceAtLeast(0).toString())
+            .addQueryParameter("limit", PAGE_SIZE.toString())
+            .addQueryParameter("sort", "date")
+            .build()
+        val fetched = client.newCall(GET(url.toString(), headers)).execute()
+        if (!fetched.isSuccessful) {
+            fetched.close()
+            return AnimesPage(emptyList(), false)
+        }
+        val results = JSONObject(fetched.use { it.bodyString() })
+            .optJSONArray("results") ?: JSONArray()
+        val animes = ArrayList<SAnime>(results.length())
+        for (i in 0 until results.length()) {
+            results.optJSONObject(i)?.let { animes.add(it.toSAnime()) }
+        }
+        return AnimesPage(animes, results.length() >= PAGE_SIZE)
     }
 
     private fun parseList(response: Response): AnimesPage {
@@ -253,9 +340,14 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
         AnimeFilter.Header("搜索结果会用这里的排序；按名称搜索时 relevance 才有效"),
         SortFilter("Sort", SORT_LABELS),
+        AnimeFilter.Header("搜作者：输入作者名/用户名，直接列出该作者的投稿"),
+        TargetFilter("搜索目标", TARGET_LABELS),
     )
 
     internal class SortFilter(name: String, labels: Array<String>) :
+        AnimeFilter.Select<String>(name, labels)
+
+    internal class TargetFilter(name: String, labels: Array<String>) :
         AnimeFilter.Select<String>(name, labels)
 
     // ============================== Preferences ==============================
@@ -318,7 +410,19 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
 
     companion object {
         private const val PAGE_SIZE = 32
+        private const val USER_LIMIT = 10
         private const val X_VERSION_SALT = "mSvL05GfEmeEmsEYfGCnVpEjYgTJraJN"
+
+        // Markers carried on our own requests so the parse step knows which index answered.
+        private const val MARKER_TARGET = "__target"
+        private const val MARKER_PAGE = "__page"
+        private const val TARGET_AUTO = 0
+        private const val TARGET_AUTHOR = 2
+        private val TARGET_LABELS = arrayOf(
+            "自动（视频为空时按作者）",
+            "只搜视频",
+            "只搜作者",
+        )
 
         private val SORT_VALUES = arrayOf("relevance", "trending", "date", "popularity", "views", "likes")
 
