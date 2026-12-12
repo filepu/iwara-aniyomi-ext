@@ -117,7 +117,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         // match is only trusted when exactly one of the accounts actually has uploads.
         val userId = findUser(users, query, usernameOnly = true)?.optString("id")
             ?.ifBlank { null }
-            ?: uniqueUploaderId(users, query, requestedPage)
+            ?: uniqueUploaderId(users, query)
         if (userId == null) return result
 
         val channel = authorVideosPage(userId, requestedPage)
@@ -197,12 +197,12 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
      * ambiguous and must not hijack the keyword results, so it only wins when one account has
      * uploads and the others have none.
      */
-    private fun uniqueUploaderId(users: JSONArray, query: String, page: Int): String? {
+    private fun uniqueUploaderId(users: JSONArray, query: String): String? {
         var only: String? = null
         for (candidate in nameMatches(users, query).take(MAX_AUTHOR_PROBES)) {
             val id = candidate.optString("id")
             if (id.isBlank()) continue
-            if (authorVideosPage(id, page).animes.isEmpty()) continue
+            if (!authorHasUploads(id)) continue
             if (only != null) return null
             only = id
         }
@@ -226,9 +226,16 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         return AnimesPage(emptyList(), false)
     }
 
+    /** "Has uploads" must ignore the private-video preference, or a private-only channel looks dead. */
+    private fun authorHasUploads(userId: String): Boolean =
+        authorResults(userId, 1).length() > 0
+
     /** Pages one uploader's videos; the API filters by user id, not by username. */
-    private fun authorVideosPage(userId: String, page: Int): AnimesPage {
-        if (userId.isBlank()) return AnimesPage(emptyList(), false)
+    private fun authorVideosPage(userId: String, page: Int): AnimesPage =
+        authorResults(userId, page).toAnimesPage()
+
+    private fun authorResults(userId: String, page: Int): JSONArray {
+        if (userId.isBlank()) return JSONArray()
         val url = "$apiUrl/videos".toHttpUrl().newBuilder()
             .addQueryParameter("user", userId)
             .addQueryParameter("page", (page - 1).coerceAtLeast(0).toString())
@@ -238,30 +245,41 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         val fetched = client.newCall(GET(url.toString(), headers)).execute()
         if (!fetched.isSuccessful) {
             fetched.close()
-            return AnimesPage(emptyList(), false)
+            return JSONArray()
         }
-        val results = JSONObject(fetched.use { it.bodyString() })
-            .optJSONArray("results") ?: JSONArray()
-        val animes = ArrayList<SAnime>(results.length())
-        for (i in 0 until results.length()) {
-            results.optJSONObject(i)?.let { animes.add(it.toSAnime()) }
-        }
-        return AnimesPage(animes, results.length() >= PAGE_SIZE)
+        return JSONObject(fetched.use { it.bodyString() }).optJSONArray("results") ?: JSONArray()
     }
 
     private fun parseList(response: Response): AnimesPage {
         val root = JSONObject(response.bodyString())
         val results = root.optJSONArray("results") ?: JSONArray()
-        val animes = ArrayList<SAnime>(results.length())
-        for (i in 0 until results.length()) {
-            results.optJSONObject(i)?.let { animes.add(it.toSAnime()) }
+        return results.toAnimesPage()
+    }
+
+    /**
+     * Iwara's index and uploader lists both hand out private videos (title, cover, counters);
+     * only /video/{id} refuses them. They are dead entries, so they are marked here and can be
+     * dropped with the preference below.
+     */
+    private fun JSONArray.toAnimesPage(): AnimesPage {
+        val hidePrivate = preferences.getBoolean(KEY_HIDE_PRIVATE, false)
+        val animes = ArrayList<SAnime>(length())
+        for (i in 0 until length()) {
+            val item = optJSONObject(i) ?: continue
+            if (hidePrivate && item.optBoolean("private")) continue
+            animes.add(item.toSAnime())
         }
-        return AnimesPage(animes, results.length() >= PAGE_SIZE)
+        return AnimesPage(animes, length() >= PAGE_SIZE)
     }
 
     private fun JSONObject.toSAnime(): SAnime = SAnime.create().apply {
+        val name = optStringOrNull("title") ?: "Iwara video"
         url = "/video/${optString("id")}"
-        title = optStringOrNull("title") ?: "Iwara video"
+        title = when {
+            optBoolean("private") -> "【私有】$name"
+            optBoolean("unlisted") -> "【不公开】$name"
+            else -> name
+        }
         thumbnail_url = thumbnailUrl()
         description = optStringOrNull("body")
         genre = tagList()
@@ -276,9 +294,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
 
     override fun animeDetailsParse(response: Response): SAnime {
         val data = JSONObject(response.bodyString())
-        if (!data.has("id")) {
-            throw Exception("Iwara: 视频不可见（私密、已删除或需要登录）")
-        }
+        if (!data.has("id")) throw Exception(invisibleReason(data))
         return SAnime.create().apply {
             url = "/video/${data.optString("id")}"
             title = data.optStringOrNull("title") ?: "Iwara video"
@@ -289,6 +305,22 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
             thumbnail_url = data.thumbnailUrl()
             status = SAnime.COMPLETED
         }
+    }
+
+    /**
+     * A private video answers `{"message":"errors.privateVideo","data":{"user":{...}}}`, so the
+     * uploader is still known even though the video is not readable.
+     */
+    private fun invisibleReason(root: JSONObject): String {
+        val error = root.optString("message").lowercase(Locale.US)
+        val author = root.optJSONObject("data")?.optJSONObject("user")
+            ?.optStringOrNull("name")
+        val reason = when {
+            "private" in error -> "私有视频，只有作者本人可见"
+            "notfound" in error || "not_found" in error -> "视频不存在（可能已删除）"
+            else -> "视频不可见（私密、已删除或需要登录）"
+        }
+        return if (author == null) "Iwara: $reason" else "Iwara: $reason（作者：$author）"
     }
 
     /** The API dates everything in ISO-8601 UTC; the details page shows it as a plain date. */
@@ -316,6 +348,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
             )
         }
         optStringOrNull("rating")?.let { meta.add("分级：$it") }
+        if (optBoolean("private")) meta.add("状态：私有（仅作者本人可见）")
         if (optBoolean("unlisted")) meta.add("状态：不公开（unlisted）")
         return (listOf(body).filter { it.isNotBlank() } + meta.joinToString("\n"))
             .joinToString("\n\n")
@@ -472,6 +505,13 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         SwitchPreferenceCompat(screen.context).apply {
+            key = KEY_HIDE_PRIVATE
+            title = "隐藏私有视频"
+            summary = "私有视频只有作者本人能看，打开后在搜索/列表里不显示。关闭时会标成【私有】"
+            setDefaultValue(false)
+        }.also(screen::addPreference)
+
+        SwitchPreferenceCompat(screen.context).apply {
             key = "show_preview"
             title = "显示 preview 低清预览流"
             summary = "关闭后只保留原画、540p、360p"
@@ -528,6 +568,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
 
     companion object {
         private const val PAGE_SIZE = 32
+        private const val KEY_HIDE_PRIVATE = "hide_private"
         private const val USER_LIMIT = 10
         private const val MAX_AUTHOR_PROBES = 6
         private const val X_VERSION_SALT = "mSvL05GfEmeEmsEYfGCnVpEjYgTJraJN"
