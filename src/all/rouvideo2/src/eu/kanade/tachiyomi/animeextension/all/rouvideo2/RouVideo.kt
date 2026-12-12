@@ -55,23 +55,25 @@ abstract class RouVideo : AnimeHttpSource() {
     )
 
     override fun popularAnimeRequest(page: Int): Request =
-        GET(listingUrl(filters = null, order = ORDER_TRENDING, page = page), headers)
+        GET(listingUrl(filters = null, sort = SORT_VIEWS, page = page), headers)
 
     override fun popularAnimeParse(response: Response): AnimesPage = parseList(response)
 
     override fun latestUpdatesRequest(page: Int): Request =
-        GET(listingUrl(filters = null, order = ORDER_NEW, page = page), headers)
+        GET(listingUrl(filters = null, sort = SORT_NEW, page = page), headers)
 
     override fun latestUpdatesParse(response: Response): AnimesPage = parseList(response)
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val tag = selectedTag(filters)
+        val sort = sortOf(filters)
         return if (query.isBlank()) {
-            GET(listingUrl(filters, orderOf(filters), page), headers)
+            GET(listingUrl(filters, sort, page), headers)
         } else {
             val params = buildString {
                 append("q=").append(URLEncoder.encode(query, "UTF-8"))
                 if (tag.isNotBlank()) append("&t=").append(URLEncoder.encode(tag, "UTF-8"))
+                if (sort.searchSort.isNotBlank()) append("&sort=").append(sort.searchSort)
                 append("&page=").append(page)
             }
             GET("$baseUrl/search?$params", headers)
@@ -84,14 +86,27 @@ abstract class RouVideo : AnimeHttpSource() {
      * A board is a tag page (`/t/<tag>`); "全部" keeps the plain video feed.
      * A tag typed into the text filter wins over the selected board.
      */
-    private fun listingUrl(filters: AnimeFilterList?, order: String, page: Int): String {
+    private fun listingUrl(filters: AnimeFilterList?, sort: SortOption, page: Int): String {
         val tag = filters?.let(::selectedTag).orEmpty()
         return when {
-            tag == BOARD_SERIES_ALL -> "$baseUrl/series?page=$page"
-            tag == BOARD_SERIES_AI -> "$baseUrl/series?tag=${URLEncoder.encode("AI短劇", "UTF-8")}&page=$page"
-            tag.isBlank() -> "$baseUrl/v?order=$order&page=$page"
-            else -> "$baseUrl/t/${URLEncoder.encode(tag, "UTF-8")}?order=$order&page=$page"
+            tag == BOARD_SERIES_ALL -> seriesUrl(tag = null, sort = sort, page = page)
+            tag == BOARD_SERIES_AI -> seriesUrl(tag = SERIES_AI_TAG, sort = sort, page = page)
+            tag.isBlank() -> "$baseUrl/v?order=${sort.videoOrder}&page=$page"
+            else -> "$baseUrl/t/${URLEncoder.encode(tag, "UTF-8")}?order=${sort.videoOrder}&page=$page"
         }
+    }
+
+    /**
+     * The series library takes three search params: `tag`, `s` (sort key: updated / hot /
+     * likes / most, `updated` is implicit) and `page`. Sending `order=` there does nothing,
+     * which is why the boards used to look frozen when changing the sort.
+     */
+    private fun seriesUrl(tag: String?, sort: SortOption, page: Int): String {
+        val params = ArrayList<String>()
+        if (!tag.isNullOrBlank()) params.add("tag=" + URLEncoder.encode(tag, "UTF-8"))
+        if (sort.seriesSort.isNotBlank()) params.add("s=" + sort.seriesSort)
+        params.add("page=$page")
+        return "$baseUrl/series?" + params.joinToString("&")
     }
 
     private fun selectedTag(filters: AnimeFilterList): String {
@@ -101,12 +116,10 @@ abstract class RouVideo : AnimeHttpSource() {
         return category.values[category.state].takeUnless { it == "全部" }.orEmpty()
     }
 
-    private fun orderOf(filters: AnimeFilterList): String =
-        when ((filters.getOrNull(1) as? SortFilter)?.let { it.values[it.state] }) {
-            "最热" -> ORDER_TRENDING
-            "最多点赞" -> ORDER_LIKES
-            else -> ORDER_NEW
-        }
+    private fun sortOf(filters: AnimeFilterList): SortOption {
+        val index = (filters.getOrNull(1) as? SortFilter)?.state ?: 0
+        return SORTS.getOrElse(index) { SORT_NEW }
+    }
 
     private fun parseList(response: Response): AnimesPage {
         val document = response.asJsoup()
@@ -129,8 +142,16 @@ abstract class RouVideo : AnimeHttpSource() {
                 },
             )
         }
-        return AnimesPage(animes, animes.size >= if (isSeries) SERIES_PAGE_SIZE else PAGE_SIZE)
+        val hasNext = if (isSeries) {
+            animes.size >= SERIES_PAGE_SIZE || hasNextLink(document)
+        } else {
+            animes.size >= PAGE_SIZE
+        }
+        return AnimesPage(animes, hasNext)
     }
+
+    private fun hasNextLink(document: Document): Boolean =
+        document.select("""a[href*="page="]""").any { it.text().contains("下一頁") }
 
     // ============================== Details ==============================
 
@@ -324,21 +345,35 @@ abstract class RouVideo : AnimeHttpSource() {
         ),
     )
 
+    /** 站点用三种排序键：影片列表是 `order`，剧集库是 `s`，搜索是 `sort`。 */
+    private data class SortOption(
+        val label: String,
+        val videoOrder: String,
+        val seriesSort: String,
+        val searchSort: String,
+    )
+
     private class SortFilter : AnimeFilter.Select<String>(
         "排序",
-        arrayOf("最新", "最热", "最多点赞"),
+        arrayOf("最新", "最多观看", "最多喜欢"),
     )
 
     private class TagFilter : AnimeFilter.Text("自定义标签（留空则用上面选的板块）")
 
     companion object {
         private const val PAGE_SIZE = 26
-        private const val SERIES_PAGE_SIZE = 20
+        private const val SERIES_PAGE_SIZE = 26
         private const val BOARD_SERIES_ALL = "全部劇集"
         private const val BOARD_SERIES_AI = "AI短劇（剧集）"
-        private const val ORDER_TRENDING = "trending"
-        private const val ORDER_NEW = "createdAt"
-        private const val ORDER_LIKES = "likeCount"
+        private const val SERIES_AI_TAG = "AI短劇"
+
+        private val SORTS = listOf(
+            SortOption("最新", videoOrder = "createdAt", seriesSort = "", searchSort = ""),
+            SortOption("最多观看", videoOrder = "viewCount", seriesSort = "hot", searchSort = "viewCount:desc"),
+            SortOption("最多喜欢", videoOrder = "likeCount", seriesSort = "likes", searchSort = "likeCount:desc"),
+        )
+        private val SORT_NEW = SORTS[0]
+        private val SORT_VIEWS = SORTS[1]
         private val EPISODE_REGEX = Regex("""第\s*(\d+)\s*集""")
         private val QUALITY_REGEX = Regex("""-(\d{3,4})/index""")
         private val VIEWS_REGEX = Regex("""([\d,.]+\s*[萬万]?)\s*次觀看""")
