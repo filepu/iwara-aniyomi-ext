@@ -213,7 +213,7 @@ abstract class RouVideo : AnimeHttpSource() {
 
     companion object {
         init {
-            dumpBootFlag("clinit")
+            dumpBootFlag("clinit-start")
         }
 
         private fun dumpBootFlag(stage: String) {
@@ -234,10 +234,18 @@ abstract class RouVideo : AnimeHttpSource() {
         }
 
         private const val PAGE_SIZE = 26
-        private val EV_REGEX = Regex("""ev:${'$'}R\[\d+]=\{d:"([^"]+)",k:(\d+)}""")
-        private val QUALITY_REGEX = Regex("""-(\d{3,4})/index""")
-        private val VIEWS_REGEX = Regex("""([\d,.]+\s*[萬万]?)\s*次觀看""")
-        private val DURATION_REGEX = Regex("""\d+分\d+秒|\d+:\d{2}""")
-        private val CATEGORY_REGEX = Regex("""#\s*([^\s#]+)""")
+        private val EV_REGEX = bootRegex("""ev:${'$'}R\[\d+]=\{d:"([^"]+)",k:(\d+)}""", "ev")
+        private val QUALITY_REGEX = bootRegex("""-(\d{3,4})/index""", "quality")
+        private val VIEWS_REGEX = bootRegex("""([\d,.]+\s*[萬万]?)\s*次觀看""", "views")
+        private val DURATION_REGEX = bootRegex("""\d+分\d+秒|\d+:\d{2}""", "duration")
+        private val CATEGORY_REGEX = bootRegex("""#\s*([^\s#]+)""", "category")
+            .also { dumpBootFlag("clinit-done") }
+
+        private fun bootRegex(pattern: String, tag: String): Regex = try {
+            Regex(pattern)
+        } catch (t: Throwable) {
+            dumpBootFlag("clinit-fail-$tag-${t.javaClass.simpleName}")
+            throw t
+        }
     }
 }
