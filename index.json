@@ -36,10 +36,10 @@
   {
     "name": "Aniyomi: RouVideo",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.rouvideo",
-    "apk": "aniyomi-all.rouvideo-v16.18.apk",
+    "apk": "aniyomi-all.rouvideo-v16.19.apk",
     "lang": "all",
-    "code": 18,
-    "version": "16.18",
+    "code": 19,
+    "version": "16.19",
     "nsfw": 1,
     "sources": [
       {
