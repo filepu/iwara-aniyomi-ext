@@ -1,5 +1,9 @@
 package eu.kanade.tachiyomi.animeextension.all.rouvideo2
 
+import android.content.ContentValues
+import android.content.Context
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Base64
 import aniyomi.lib.m3u8server.M3u8ServerManager
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
@@ -203,7 +207,10 @@ abstract class RouVideo : AnimeHttpSource() {
 
     // ============================== Episodes ==============================
 
-    override fun episodeListRequest(anime: SAnime): Request = GET(getAnimeUrl(anime), videoHeaders)
+    override fun episodeListRequest(anime: SAnime): Request {
+        diag("episodeListRequest ${anime.url}")
+        return GET(getAnimeUrl(anime), videoHeaders)
+    }
 
     override fun episodeListParse(response: Response): List<SEpisode> {
         val path = response.request.url.encodedPath
@@ -242,12 +249,15 @@ abstract class RouVideo : AnimeHttpSource() {
 
     // ============================== Videos ==============================
 
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> = listOf(
-        Hoster(
-            hosterName = "肉視頻",
-            hosterUrl = episode.url,
-        ),
-    )
+    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+        diag("hoster ok url=${episode.url}")
+        return listOf(
+            Hoster(
+                hosterName = "肉視頻",
+                hosterUrl = episode.url,
+            ),
+        )
+    }
 
     // Unused: the flow is fully overridden by getHosterList / getVideoList.
     override fun hosterListParse(response: Response): List<Hoster> =
@@ -257,40 +267,85 @@ abstract class RouVideo : AnimeHttpSource() {
         throw UnsupportedOperationException("RouVideo uses a direct page flow")
 
     override suspend fun getVideoList(hoster: Hoster): List<Video> {
-        val page = client.newCall(GET(baseUrl + hoster.hosterUrl, videoHeaders))
-            .awaitSuccess()
-            .body
-            .string()
-        val (data, shift) = extractPlayback(page)
-            ?: throw Exception("肉視頻：页面结构已变化，拿不到播放数据")
-        val playback = JSONObject(decodePlayback(data, shift))
-        val path = playback.optString("videoUrl").ifBlank {
-            throw Exception("肉視頻：播放地址解析失败")
+        val log = StringBuilder("getVideoList ${hoster.hosterUrl}\n")
+        try {
+            val page = client.newCall(GET(baseUrl + hoster.hosterUrl, videoHeaders))
+                .awaitSuccess()
+                .body
+                .string()
+            val (data, shift) = extractPlayback(page)
+                ?: throw Exception("页面结构已变化，拿不到播放数据")
+            val playback = JSONObject(decodePlayback(data, shift))
+            val path = playback.optString("videoUrl").ifBlank {
+                throw Exception("播放地址解析失败")
+            }
+            val endpoint = if (path.startsWith("http")) path else baseUrl + path
+
+            // The site redirects to a signed CDN playlist; resolving it once gives both the
+            // final URL and the only quality it publishes (e.g. "...-720/").
+            val resolved = runCatching {
+                client.newCall(GET(endpoint, videoHeaders)).execute().use { it.request.url.toString() }
+            }.getOrDefault(endpoint)
+            log.append("endpoint=").append(endpoint).append('\n')
+            log.append("resolved=").append(resolved).append('\n')
+
+            val quality = QUALITY_REGEX.find(resolved)?.groupValues?.get(1)?.let { "${it}p" } ?: "auto"
+
+            val proxied = runCatching {
+                m3u8Server.startServer()
+                // The local server routes anything under `/m3u8`, so giving the URL a real
+                // `.m3u8` leaf makes players that sniff by extension pick the HLS demuxer.
+                m3u8Server.processM3u8Url(resolved, "$baseUrl/", videoHeaders["User-Agent"])
+                    ?.replace("/m3u8?", "/m3u8/stream.m3u8?")
+            }.getOrElse { e ->
+                log.append("server fail: ").append(e).append('\n')
+                null
+            }
+            log.append("proxied=").append(proxied).append('\n')
+            if (proxied == null) throw Exception("本地代理启动失败")
+
+            val problem = playlistProblem(proxied)
+            log.append("probe=").append(problem ?: "ok").append('\n')
+            if (problem != null) throw Exception(problem)
+
+            log.append("done\n")
+            diag(log.toString())
+            return listOf(Video(videoUrl = proxied, videoTitle = "HLS $quality", headers = videoHeaders))
+        } catch (e: Throwable) {
+            log.append("ERROR ").append(e.javaClass.simpleName).append(": ").append(e.message).append('\n')
+            diag(log.toString())
+            throw e
         }
-        val endpoint = if (path.startsWith("http")) path else baseUrl + path
+    }
 
-        // The site redirects to a signed CDN playlist; resolving it once gives both the
-        // final URL and the only quality it publishes (e.g. "...-720/").
-        val resolved = runCatching {
-            client.newCall(GET(endpoint, videoHeaders)).execute().use { it.request.url.toString() }
-        }.getOrDefault(endpoint)
-
-        val quality = QUALITY_REGEX.find(resolved)?.groupValues?.get(1)?.let { "${it}p" } ?: "auto"
-
-        val proxied = runCatching {
-            m3u8Server.startServer()
-            // The local server routes anything under `/m3u8`, so giving the URL a real
-            // `.m3u8` leaf makes players that sniff by extension pick the HLS demuxer.
-            m3u8Server.processM3u8Url(resolved, "$baseUrl/", videoHeaders["User-Agent"])
-                ?.replace("/m3u8?", "/m3u8/stream.m3u8?")
-        }.getOrNull() ?: throw Exception("肉視頻：本地代理启动失败")
-
-        // Open the proxied playlist ourselves first: if the server cannot reach the CDN or
-        // cannot unwrap the PNG wrapper the player would only report a useless generic
-        // "unrecognized file type", so surface the real reason instead.
-        playlistProblem(proxied)?.let { throw Exception("肉視頻：本地代理出错 —— $it") }
-
-        return listOf(Video(videoUrl = proxied, videoTitle = "HLS $quality", headers = videoHeaders))
+    /**
+     * Extensions have no Context, but they run inside the app process, so the application
+     * instance is reachable through ActivityThread. The report lands in
+     * `/sdcard/Download/DSH-Go/rv-diag.txt` for debugging playback on a real device.
+     */
+    private fun diag(text: String) {
+        runCatching {
+            val app = Class.forName("android.app.ActivityThread")
+                .getMethod("currentApplication")
+                .invoke(null) as Context
+            val resolver = app.contentResolver
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            resolver.delete(
+                collection,
+                "${MediaStore.Downloads.DISPLAY_NAME}=?",
+                arrayOf("rv-diag.txt"),
+            )
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, "rv-diag.txt")
+                put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                put(
+                    MediaStore.Downloads.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DOWNLOADS}/DSH-Go",
+                )
+            }
+            val uri = resolver.insert(collection, values) ?: return@runCatching
+            resolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }
+        }
     }
 
     /** Returns null when [url] answers with an HLS playlist, otherwise a short reason. */
