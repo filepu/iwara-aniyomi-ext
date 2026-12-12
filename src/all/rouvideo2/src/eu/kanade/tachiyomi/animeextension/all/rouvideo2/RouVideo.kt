@@ -86,10 +86,11 @@ abstract class RouVideo : AnimeHttpSource() {
      */
     private fun listingUrl(filters: AnimeFilterList?, order: String, page: Int): String {
         val tag = filters?.let(::selectedTag).orEmpty()
-        return if (tag.isBlank()) {
-            "$baseUrl/v?order=$order&page=$page"
-        } else {
-            "$baseUrl/t/${URLEncoder.encode(tag, "UTF-8")}?order=$order&page=$page"
+        return when {
+            tag == BOARD_SERIES_ALL -> "$baseUrl/series?page=$page"
+            tag == BOARD_SERIES_AI -> "$baseUrl/series?tag=${URLEncoder.encode("AI短劇", "UTF-8")}&page=$page"
+            tag.isBlank() -> "$baseUrl/v?order=$order&page=$page"
+            else -> "$baseUrl/t/${URLEncoder.encode(tag, "UTF-8")}?order=$order&page=$page"
         }
     }
 
@@ -109,11 +110,14 @@ abstract class RouVideo : AnimeHttpSource() {
 
     private fun parseList(response: Response): AnimesPage {
         val document = response.asJsoup()
+        val isSeries = response.request.url.encodedPath.startsWith("/series")
         val seen = HashSet<String>()
         val animes = ArrayList<SAnime>()
-        document.select("""a[href^="/v/"]""").forEach { anchor ->
+        val selector = if (isSeries) """a[href^="/s/"]""" else """a[href^="/v/"]"""
+        document.select(selector).forEach { anchor ->
             val href = anchor.attr("href").substringBefore('?')
-            if (!href.startsWith("/v/") || href.endsWith("/edit") || !seen.add(href)) return@forEach
+            val expected = if (isSeries) "/s/" else "/v/"
+            if (!href.startsWith(expected) || href.endsWith("/edit") || !seen.add(href)) return@forEach
             val img = anchor.selectFirst("img")
             animes.add(
                 SAnime.create().apply {
@@ -125,7 +129,7 @@ abstract class RouVideo : AnimeHttpSource() {
                 },
             )
         }
-        return AnimesPage(animes, animes.size >= PAGE_SIZE)
+        return AnimesPage(animes, animes.size >= if (isSeries) SERIES_PAGE_SIZE else PAGE_SIZE)
     }
 
     // ============================== Details ==============================
@@ -161,6 +165,13 @@ abstract class RouVideo : AnimeHttpSource() {
     private val tagRegex = Regex("""tag_names:${'$'}R\[\d+]=\[([^]]*)]""")
 
     private fun tagNames(document: Document): String? {
+        document.select("""a[href^="/t/"]""")
+            .map { it.text().trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .takeIf { it.isNotEmpty() }
+            ?.let { return it.joinToString(", ") }
+
         val raw = tagRegex.find(document.html())?.groupValues?.get(1) ?: return null
         return Regex("\"([^\"]+)\"")
             .findAll(raw)
@@ -173,13 +184,35 @@ abstract class RouVideo : AnimeHttpSource() {
 
     override fun episodeListRequest(anime: SAnime): Request = GET(getAnimeUrl(anime), videoHeaders)
 
-    override fun episodeListParse(response: Response): List<SEpisode> = listOf(
-        SEpisode.create().apply {
-            url = response.request.url.encodedPath
-            name = "Video"
-            episode_number = 1f
-        },
-    )
+    override fun episodeListParse(response: Response): List<SEpisode> {
+        val path = response.request.url.encodedPath
+        if (!path.startsWith("/s/")) {
+            return listOf(
+                SEpisode.create().apply {
+                    url = path
+                    name = "Video"
+                    episode_number = 1f
+                },
+            )
+        }
+
+        val episodes = response.asJsoup()
+            .select("""a[href^="/v/"]""")
+            .mapNotNull { anchor ->
+                val number = EPISODE_REGEX.find(anchor.text())?.groupValues?.get(1)?.toIntOrNull()
+                    ?: return@mapNotNull null
+                SEpisode.create().apply {
+                    url = anchor.attr("href").substringBefore('?')
+                    name = "第 $number 集"
+                    episode_number = number.toFloat()
+                }
+            }
+            .distinctBy { it.url }
+            .sortedBy { it.episode_number }
+
+        if (episodes.isEmpty()) throw Exception("肉視頻：剧集页里找不到选集")
+        return episodes
+    }
 
     override fun seasonListRequest(anime: SAnime): Request =
         throw UnsupportedOperationException("RouVideo has no seasons")
@@ -274,7 +307,8 @@ abstract class RouVideo : AnimeHttpSource() {
             "日本",
             "麻豆傳媒",
             "OnlyFans",
-            "AI短劇",
+            "AI短劇（剧集）",
+            "全部劇集",
             "中文字幕",
             "巨乳",
             "人妻",
@@ -299,9 +333,13 @@ abstract class RouVideo : AnimeHttpSource() {
 
     companion object {
         private const val PAGE_SIZE = 26
+        private const val SERIES_PAGE_SIZE = 20
+        private const val BOARD_SERIES_ALL = "全部劇集"
+        private const val BOARD_SERIES_AI = "AI短劇（剧集）"
         private const val ORDER_TRENDING = "trending"
         private const val ORDER_NEW = "createdAt"
         private const val ORDER_LIKES = "likeCount"
+        private val EPISODE_REGEX = Regex("""第\s*(\d+)\s*集""")
         private val QUALITY_REGEX = Regex("""-(\d{3,4})/index""")
         private val VIEWS_REGEX = Regex("""([\d,.]+\s*[萬万]?)\s*次觀看""")
         private val DURATION_REGEX = Regex("""\d+分\d+秒|\d+:\d{2}""")
