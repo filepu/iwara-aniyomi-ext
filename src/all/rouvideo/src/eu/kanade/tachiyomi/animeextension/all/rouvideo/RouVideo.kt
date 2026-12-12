@@ -5,12 +5,14 @@ import aniyomi.lib.m3u8server.M3u8ServerManager
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.SAnime
+import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.annotation.Source
-import keiyoushi.utils.AnimeHttpLegacySource
 import okhttp3.Headers
 import okhttp3.Request
 import okhttp3.Response
@@ -31,7 +33,7 @@ import java.net.URLEncoder
  * The bundled m3u8 server unwraps that container and re-serves clean MPEG-TS on localhost.
  */
 @Source
-abstract class RouVideo : AnimeHttpLegacySource() {
+abstract class RouVideo : AnimeHttpSource() {
 
     override val supportsLatest: Boolean = true
 
@@ -128,24 +130,42 @@ abstract class RouVideo : AnimeHttpLegacySource() {
 
     // ============================== Episodes ==============================
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> = listOf(
+    override fun episodeListRequest(anime: SAnime): Request = GET(getAnimeUrl(anime), videoHeaders)
+
+    override fun episodeListParse(response: Response): List<SEpisode> = listOf(
         SEpisode.create().apply {
-            url = anime.url
+            url = response.request.url.encodedPath
             name = "Video"
             episode_number = 1f
         },
     )
 
-    override fun episodeListParse(response: Response): List<SEpisode> =
-        throw UnsupportedOperationException()
+    override fun seasonListRequest(anime: SAnime): Request =
+        throw UnsupportedOperationException("RouVideo has no seasons")
+
+    override fun seasonListParse(response: Response): List<SAnime> = emptyList()
 
     // ============================== Videos ==============================
 
-    override fun videoListRequest(episode: SEpisode): Request =
-        GET(baseUrl + episode.url, videoHeaders)
+    override suspend fun getHosterList(episode: SEpisode): List<Hoster> = listOf(
+        Hoster(
+            hosterName = "肉視頻",
+            hosterUrl = episode.url,
+        ),
+    )
 
-    override fun videoListParse(response: Response): List<Video> {
-        val page = response.body.string()
+    // Unused: the flow is fully overridden by getHosterList / getVideoList.
+    override fun hosterListParse(response: Response): List<Hoster> =
+        throw UnsupportedOperationException("RouVideo uses a direct page flow")
+
+    override fun videoListParse(response: Response, hoster: Hoster): List<Video> =
+        throw UnsupportedOperationException("RouVideo uses a direct page flow")
+
+    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+        val page = client.newCall(GET(baseUrl + hoster.hosterUrl, videoHeaders))
+            .awaitSuccess()
+            .body
+            .string()
         val match = EV_REGEX.find(page)
             ?: throw Exception("肉視頻：页面结构已变化，拿不到播放数据")
         val playback = JSONObject(decodePlayback(match.groupValues[1], match.groupValues[2].toInt()))

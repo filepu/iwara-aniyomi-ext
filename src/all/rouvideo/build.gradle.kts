@@ -6,16 +6,14 @@ plugins {
 
 yuzono {
     name = "RouVideo"
-    versionCode = 19
+    versionCode = 20
     contentWarning = ContentWarning.NSFW
     libVersion = "16"
 
-    listOf("all", "zh", "en", "vi").forEach {
-        source {
-            name = "肉視頻"
-            lang = it
-            baseUrl = "https://rou.video"
-        }
+    source {
+        name = "肉視頻"
+        lang = "all"
+        baseUrl = "https://rou.video"
     }
 
     deeplink {
