@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.animeextension.all.rouvideo2
 
 import android.util.Base64
 import aniyomi.lib.m3u8server.M3u8ServerManager
+import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.SAnime
@@ -47,24 +48,64 @@ abstract class RouVideo : AnimeHttpSource() {
 
     // ============================== Catalogue ==============================
 
+    override fun getFilterList(): AnimeFilterList = AnimeFilterList(
+        CategoryFilter(),
+        SortFilter(),
+        TagFilter(),
+    )
+
     override fun popularAnimeRequest(page: Int): Request =
-        GET("$baseUrl/v?order=trending&page=$page", headers)
+        GET(listingUrl(filters = null, order = ORDER_TRENDING, page = page), headers)
 
     override fun popularAnimeParse(response: Response): AnimesPage = parseList(response)
 
     override fun latestUpdatesRequest(page: Int): Request =
-        GET("$baseUrl/v?order=createdAt&page=$page", headers)
+        GET(listingUrl(filters = null, order = ORDER_NEW, page = page), headers)
 
     override fun latestUpdatesParse(response: Response): AnimesPage = parseList(response)
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request =
-        if (query.isBlank()) {
-            latestUpdatesRequest(page)
+    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+        val tag = selectedTag(filters)
+        return if (query.isBlank()) {
+            GET(listingUrl(filters, orderOf(filters), page), headers)
         } else {
-            GET("$baseUrl/search?q=${URLEncoder.encode(query, "UTF-8")}&page=$page", headers)
+            val params = buildString {
+                append("q=").append(URLEncoder.encode(query, "UTF-8"))
+                if (tag.isNotBlank()) append("&t=").append(URLEncoder.encode(tag, "UTF-8"))
+                append("&page=").append(page)
+            }
+            GET("$baseUrl/search?$params", headers)
         }
+    }
 
     override fun searchAnimeParse(response: Response): AnimesPage = parseList(response)
+
+    /**
+     * A board is a tag page (`/t/<tag>`); "全部" keeps the plain video feed.
+     * A tag typed into the text filter wins over the selected board.
+     */
+    private fun listingUrl(filters: AnimeFilterList?, order: String, page: Int): String {
+        val tag = filters?.let(::selectedTag).orEmpty()
+        return if (tag.isBlank()) {
+            "$baseUrl/v?order=$order&page=$page"
+        } else {
+            "$baseUrl/t/${URLEncoder.encode(tag, "UTF-8")}?order=$order&page=$page"
+        }
+    }
+
+    private fun selectedTag(filters: AnimeFilterList): String {
+        val custom = (filters.getOrNull(2) as? TagFilter)?.state?.trim().orEmpty()
+        if (custom.isNotBlank()) return custom
+        val category = filters.getOrNull(0) as? CategoryFilter ?: return ""
+        return category.values[category.state].takeUnless { it == "全部" }.orEmpty()
+    }
+
+    private fun orderOf(filters: AnimeFilterList): String =
+        when ((filters.getOrNull(1) as? SortFilter)?.let { it.values[it.state] }) {
+            "最热" -> ORDER_TRENDING
+            "最多点赞" -> ORDER_LIKES
+            else -> ORDER_NEW
+        }
 
     private fun parseList(response: Response): AnimesPage {
         val document = response.asJsoup()
@@ -223,8 +264,44 @@ abstract class RouVideo : AnimeHttpSource() {
         return String(bytes, Charsets.UTF_8)
     }
 
+    private class CategoryFilter : AnimeFilter.Select<String>(
+        "板块",
+        arrayOf(
+            "全部",
+            "自拍流出",
+            "國產AV",
+            "探花",
+            "日本",
+            "麻豆傳媒",
+            "OnlyFans",
+            "AI短劇",
+            "中文字幕",
+            "巨乳",
+            "人妻",
+            "熟女",
+            "NTR",
+            "中出",
+            "絲襪",
+            "校園",
+            "角色劇情",
+            "職場",
+            "糖心Vlog",
+            "91製片廠",
+        ),
+    )
+
+    private class SortFilter : AnimeFilter.Select<String>(
+        "排序",
+        arrayOf("最新", "最热", "最多点赞"),
+    )
+
+    private class TagFilter : AnimeFilter.Text("自定义标签（留空则用上面选的板块）")
+
     companion object {
         private const val PAGE_SIZE = 26
+        private const val ORDER_TRENDING = "trending"
+        private const val ORDER_NEW = "createdAt"
+        private const val ORDER_LIKES = "likeCount"
         private val QUALITY_REGEX = Regex("""-(\d{3,4})/index""")
         private val VIEWS_REGEX = Regex("""([\d,.]+\s*[萬万]?)\s*次觀看""")
         private val DURATION_REGEX = Regex("""\d+分\d+秒|\d+:\d{2}""")
