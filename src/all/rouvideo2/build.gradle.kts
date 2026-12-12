@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "RouVideo2"
-    versionCode = 21
+    versionCode = 22
     contentWarning = ContentWarning.NSFW
     libVersion = "16"
 

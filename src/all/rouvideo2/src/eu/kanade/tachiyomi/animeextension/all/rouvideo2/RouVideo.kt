@@ -1,5 +1,8 @@
 package eu.kanade.tachiyomi.animeextension.all.rouvideo2
 
+import android.content.ContentValues
+import android.os.Build
+import android.provider.MediaStore
 import android.util.Base64
 import aniyomi.lib.m3u8server.M3u8ServerManager
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
@@ -13,6 +16,7 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.annotation.Source
+import keiyoushi.utils.applicationContext
 import okhttp3.Headers
 import okhttp3.Request
 import okhttp3.Response
@@ -34,6 +38,10 @@ import java.net.URLEncoder
  */
 @Source
 abstract class RouVideo : AnimeHttpSource() {
+
+    init {
+        dumpBootFlag("ctor")
+    }
 
     override val supportsLatest: Boolean = true
 
@@ -204,6 +212,27 @@ abstract class RouVideo : AnimeHttpSource() {
     }
 
     companion object {
+        init {
+            dumpBootFlag("clinit")
+        }
+
+        private fun dumpBootFlag(stage: String) {
+            runCatching {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@runCatching
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, "rv-$stage.log")
+                    put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/DSH-Go")
+                }
+                val resolver = applicationContext.contentResolver
+                resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)?.let { uri ->
+                    resolver.openOutputStream(uri)?.use {
+                        it.write("$stage ${System.currentTimeMillis()}\n".toByteArray())
+                    }
+                }
+            }
+        }
+
         private const val PAGE_SIZE = 26
         private val EV_REGEX = Regex("""ev:${'$'}R\[\d+]=\{d:"([^"]+)",k:(\d+)}""")
         private val QUALITY_REGEX = Regex("""-(\d{3,4})/index""")
