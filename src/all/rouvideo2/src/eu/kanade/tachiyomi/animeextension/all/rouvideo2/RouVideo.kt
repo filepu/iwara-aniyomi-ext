@@ -1,8 +1,5 @@
 package eu.kanade.tachiyomi.animeextension.all.rouvideo2
 
-import android.content.ContentValues
-import android.os.Build
-import android.provider.MediaStore
 import android.util.Base64
 import aniyomi.lib.m3u8server.M3u8ServerManager
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
@@ -16,7 +13,6 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.annotation.Source
-import keiyoushi.utils.applicationContext
 import okhttp3.Headers
 import okhttp3.Request
 import okhttp3.Response
@@ -38,10 +34,6 @@ import java.net.URLEncoder
  */
 @Source
 abstract class RouVideo : AnimeHttpSource() {
-
-    init {
-        dumpBootFlag("ctor")
-    }
 
     override val supportsLatest: Boolean = true
 
@@ -174,9 +166,9 @@ abstract class RouVideo : AnimeHttpSource() {
             .awaitSuccess()
             .body
             .string()
-        val match = EV_REGEX.find(page)
+        val (data, shift) = extractPlayback(page)
             ?: throw Exception("肉視頻：页面结构已变化，拿不到播放数据")
-        val playback = JSONObject(decodePlayback(match.groupValues[1], match.groupValues[2].toInt()))
+        val playback = JSONObject(decodePlayback(data, shift))
         val path = playback.optString("videoUrl").ifBlank {
             throw Exception("肉視頻：播放地址解析失败")
         }
@@ -202,6 +194,26 @@ abstract class RouVideo : AnimeHttpSource() {
     }
 
     /**
+     * Pulls `{d:"<base64>",k:<shift>}` straight out of the page. Android's Pattern is strict
+     * about the literal braces here, so this walks the string instead of using a regex.
+     */
+    private fun extractPlayback(page: String): Pair<String, Int>? {
+        val marker = page.indexOf("ev:\$R[")
+        if (marker < 0) return null
+        val dataStart = page.indexOf("={d:\"", marker)
+        if (dataStart < 0) return null
+        val from = dataStart + 5
+        val to = page.indexOf('"', from)
+        if (to < 0) return null
+        val kAt = page.indexOf("k:", to)
+        if (kAt < 0) return null
+        val kEnd = page.indexOf('}', kAt)
+        if (kEnd < 0) return null
+        val shift = page.substring(kAt + 2, kEnd).trim().toIntOrNull() ?: return null
+        return page.substring(from, to) to shift
+    }
+
+    /**
      * The page hides the playback JSON behind base64 plus a per-byte shift:
      * `atob(d)` and then subtract `k` from every char code.
      */
@@ -212,40 +224,10 @@ abstract class RouVideo : AnimeHttpSource() {
     }
 
     companion object {
-        init {
-            dumpBootFlag("clinit-start")
-        }
-
-        private fun dumpBootFlag(stage: String) {
-            runCatching {
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@runCatching
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, "rv-$stage.log")
-                    put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/DSH-Go")
-                }
-                val resolver = applicationContext.contentResolver
-                resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)?.let { uri ->
-                    resolver.openOutputStream(uri)?.use {
-                        it.write("$stage ${System.currentTimeMillis()}\n".toByteArray())
-                    }
-                }
-            }
-        }
-
         private const val PAGE_SIZE = 26
-        private val EV_REGEX = bootRegex("""ev:${'$'}R\[\d+]=\{d:"([^"]+)",k:(\d+)}""", "ev")
-        private val QUALITY_REGEX = bootRegex("""-(\d{3,4})/index""", "quality")
-        private val VIEWS_REGEX = bootRegex("""([\d,.]+\s*[萬万]?)\s*次觀看""", "views")
-        private val DURATION_REGEX = bootRegex("""\d+分\d+秒|\d+:\d{2}""", "duration")
-        private val CATEGORY_REGEX = bootRegex("""#\s*([^\s#]+)""", "category")
-            .also { dumpBootFlag("clinit-done") }
-
-        private fun bootRegex(pattern: String, tag: String): Regex = try {
-            Regex(pattern)
-        } catch (t: Throwable) {
-            dumpBootFlag("clinit-fail-$tag-${t.javaClass.simpleName}")
-            throw t
-        }
+        private val QUALITY_REGEX = Regex("""-(\d{3,4})/index""")
+        private val VIEWS_REGEX = Regex("""([\d,.]+\s*[萬万]?)\s*次觀看""")
+        private val DURATION_REGEX = Regex("""\d+分\d+秒|\d+:\d{2}""")
+        private val CATEGORY_REGEX = Regex("""#\s*([^\s#]+)""")
     }
 }
