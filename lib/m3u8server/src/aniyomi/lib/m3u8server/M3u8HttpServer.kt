@@ -295,9 +295,10 @@ class M3u8HttpServer(
     ): ByteArray = withContext(Dispatchers.IO) {
         try {
             Log.d(tag, "Fetching segment from: $url with headers: $headers (aes=${keyUrl != null})")
-            val rawSegment = fetchSegmentBytes(url, headers)
+            // Segments arrive PNG-wrapped as well; unwrap before anything else.
+            val rawSegment = PngWrapper.unwrapOrSelf(fetchSegmentBytes(url, headers))
             val plaintext = if (keyUrl != null && iv != null) {
-                val keyBytes = fetchSegmentBytes(keyUrl, headers)
+                val keyBytes = PngWrapper.unwrapOrSelf(fetchSegmentBytes(keyUrl, headers))
                 decryptAes128Cbc(rawSegment, keyBytes, iv).also {
                     Log.d(tag, "AES-128 decrypted segment: ${rawSegment.size} → ${it.size} bytes")
                 }
@@ -412,7 +413,9 @@ class M3u8HttpServer(
                     throw UpstreamStatusException(response.code, url, "Failed to fetch m3u8")
                 }
 
-                val content = response.body.string()
+                // Some hosts wrap the playlist in a PNG container (rou.video style).
+                val bytes = response.body.bytes()
+                val content = PngWrapper.unwrapOrSelf(bytes).toString(Charsets.UTF_8)
                 if (content.isBlank()) {
                     Log.e(tag, "Empty M3U8 response body")
                     throw UpstreamStatusException(502, url, "Empty response body")
@@ -438,7 +441,8 @@ class M3u8HttpServer(
                         Log.e(tag, "Fallback also failed for M3U8, HTTP code: ${response.code}")
                         throw UpstreamStatusException(response.code, url, "Fallback failed: ${primary.message}", primary)
                     }
-                    val content = response.body.string()
+                    val bytes = response.body.bytes()
+                    val content = PngWrapper.unwrapOrSelf(bytes).toString(Charsets.UTF_8)
                     if (content.isBlank()) {
                         throw UpstreamStatusException(502, url, "Empty fallback body", primary)
                     }

@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.animeextension.all.rouvideo
 
 import android.util.Base64
+import aniyomi.lib.m3u8server.M3u8ServerManager
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.SAnime
@@ -13,21 +14,34 @@ import keiyoushi.utils.AnimeHttpLegacySource
 import okhttp3.Headers
 import okhttp3.Request
 import okhttp3.Response
-import org.jsoup.nodes.Document
 import org.json.JSONObject
+import org.jsoup.nodes.Document
 import java.net.URLEncoder
 
+/**
+ * rou.video (肉視頻).
+ *
+ * Two quirks shape this source:
+ *  1. the playback block on a video page is base64 + per-byte shifted JSON that only
+ *     points at `/api/hls/<id>`, which in turn redirects to a signed CDN copy;
+ *  2. that CDN does not serve HLS directly. The playlist and every segment are delivered
+ *     as a PNG file with the real payload in a `roUd` chunk (deflate-compressed), so a
+ *     normal player only ever sees `image/png`.
+ *
+ * The bundled m3u8 server unwraps that container and re-serves clean MPEG-TS on localhost.
+ */
 @Source
 abstract class RouVideo : AnimeHttpLegacySource() {
 
     override val supportsLatest: Boolean = true
 
-    private val videoHeaders: Headers by lazy {
-        headers.newBuilder()
+    private val m3u8Server by lazy { M3u8ServerManager(client) }
+
+    private val videoHeaders: Headers
+        get() = headers.newBuilder()
             .set("Referer", "$baseUrl/")
             .set("Origin", baseUrl)
             .build()
-    }
 
     // ============================== Catalogue ==============================
 
@@ -56,7 +70,7 @@ abstract class RouVideo : AnimeHttpLegacySource() {
         val animes = ArrayList<SAnime>()
         document.select("""a[href^="/v/"]""").forEach { anchor ->
             val href = anchor.attr("href").substringBefore('?')
-            if (!href.startsWith("/v/") || !seen.add(href)) return@forEach
+            if (!href.startsWith("/v/") || href.endsWith("/edit") || !seen.add(href)) return@forEach
             val img = anchor.selectFirst("img")
             animes.add(
                 SAnime.create().apply {
@@ -79,6 +93,7 @@ abstract class RouVideo : AnimeHttpLegacySource() {
 
     override fun animeDetailsParse(response: Response): SAnime {
         val document = response.asJsoup()
+        val text = document.text()
         return SAnime.create().apply {
             url = response.request.url.encodedPath
             title = document.selectFirst("h1")?.text()?.trim()?.ifBlank { null }
@@ -87,8 +102,17 @@ abstract class RouVideo : AnimeHttpLegacySource() {
                     .orEmpty()
             thumbnail_url = document.selectFirst("meta[property=og:image]")?.attr("content")
             genre = tagNames(document)
+            description = buildDescription(text)
             status = SAnime.COMPLETED
         }
+    }
+
+    private fun buildDescription(pageText: String): String? {
+        val parts = ArrayList<String>()
+        VIEWS_REGEX.find(pageText)?.let { parts.add("观看：${it.groupValues[1].trim()} 次") }
+        DURATION_REGEX.find(pageText)?.let { parts.add("时长：${it.value}") }
+        CATEGORY_REGEX.find(pageText)?.let { parts.add("分类：${it.groupValues[1].trim()}") }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString("\n")
     }
 
     private val tagRegex = Regex("""tag_names:${'$'}R\[\d+]=\[([^]]*)]""")
@@ -104,49 +128,54 @@ abstract class RouVideo : AnimeHttpLegacySource() {
 
     // ============================== Episodes ==============================
 
-    override fun episodeListRequest(anime: SAnime): Request = animeDetailsRequest(anime)
+    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> = listOf(
+        SEpisode.create().apply {
+            url = anime.url
+            name = "Video"
+            episode_number = 1f
+        },
+    )
 
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        val id = response.request.url.pathSegments.lastOrNull()?.takeIf { it.isNotBlank() }
-            ?: return emptyList()
-        return listOf(
-            SEpisode.create().apply {
-                url = "/v/$id"
-                name = "Video"
-                episode_number = 1f
-                date_upload = System.currentTimeMillis()
-            },
-        )
-    }
-
-    override fun getEpisodeUrl(episode: SEpisode): String = baseUrl + episode.url
+    override fun episodeListParse(response: Response): List<SEpisode> =
+        throw UnsupportedOperationException()
 
     // ============================== Videos ==============================
 
-    override fun videoListRequest(episode: SEpisode): Request = GET(getEpisodeUrl(episode), headers)
+    override fun videoListRequest(episode: SEpisode): Request =
+        GET(baseUrl + episode.url, videoHeaders)
 
     override fun videoListParse(response: Response): List<Video> {
         val page = response.body.string()
         val match = EV_REGEX.find(page)
-            ?: throw Exception("肉視頻：页面结构已变化，暂时拿不到播放地址")
-        val decoded = decodePlayback(match.groupValues[1], match.groupValues[2].toInt())
-        val url = runCatching { JSONObject(decoded).optString("videoUrl") }.getOrNull().orEmpty()
-        if (url.isBlank()) throw Exception("肉視頻：播放地址解析失败")
+            ?: throw Exception("肉視頻：页面结构已变化，拿不到播放数据")
+        val playback = JSONObject(decodePlayback(match.groupValues[1], match.groupValues[2].toInt()))
+        val path = playback.optString("videoUrl").ifBlank {
+            throw Exception("肉視頻：播放地址解析失败")
+        }
+        val endpoint = if (path.startsWith("http")) path else baseUrl + path
 
-        val absolute = if (url.startsWith("http")) url else baseUrl + url
-        return listOf(
-            Video(
-                videoUrl = absolute,
-                videoTitle = "HLS（站点加密流，可能无法播放）",
-                headers = videoHeaders,
-            ),
-        )
+        // The site redirects to a signed CDN playlist; resolving it once gives both the
+        // final URL and the only quality it publishes (e.g. "...-720/").
+        val resolved = runCatching {
+            client.newCall(GET(endpoint, videoHeaders)).execute().use { it.request.url.toString() }
+        }.getOrDefault(endpoint)
+
+        val quality = QUALITY_REGEX.find(resolved)?.groupValues?.get(1)?.let { "${it}p" } ?: "auto"
+        val proxied = runCatching {
+            m3u8Server.startServer()
+            m3u8Server.processM3u8Url(resolved, "$baseUrl/", videoHeaders["User-Agent"])
+        }.getOrNull()
+
+        // If the proxy cannot start, hand the raw endpoint over anyway: some players
+        // manage to decode the plain playlist on their own.
+        val url = proxied ?: resolved
+        val label = if (proxied != null) "HLS $quality" else "HLS $quality（直连，可能无声）"
+        return listOf(Video(videoUrl = url, videoTitle = label, headers = videoHeaders))
     }
 
     /**
-     * The site hides its playlist behind base64 + per-byte shift:
-     * `atob(d)` then subtract `k` from every char code, which yields
-     * `{"videoUrl":"/api/hls/<id>","thumbVTTUrl":"…"}`.
+     * The page hides the playback JSON behind base64 plus a per-byte shift:
+     * `atob(d)` and then subtract `k` from every char code.
      */
     private fun decodePlayback(data: String, shift: Int): String {
         val raw = Base64.decode(data, Base64.DEFAULT)
@@ -157,5 +186,9 @@ abstract class RouVideo : AnimeHttpLegacySource() {
     companion object {
         private const val PAGE_SIZE = 26
         private val EV_REGEX = Regex("""ev:${'$'}R\[\d+]=\{d:"([^"]+)",k:(\d+)}""")
+        private val QUALITY_REGEX = Regex("""-(\d{3,4})/index""")
+        private val VIEWS_REGEX = Regex("""([\d,.]+\s*[萬万]?)\s*次觀看""")
+        private val DURATION_REGEX = Regex("""\d+分\d+秒|\d+:\d{2}""")
+        private val CATEGORY_REGEX = Regex("""#\s*([^\s#]+)""")
     }
 }

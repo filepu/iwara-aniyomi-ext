@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "RouVideo"
-    versionCode = 18
+    versionCode = 19
     contentWarning = ContentWarning.NSFW
     libVersion = "16"
 
@@ -23,4 +23,8 @@ yuzono {
         path("/t/.*")
         path("/v/.*")
     }
+}
+
+dependencies {
+    implementation(project(":lib:m3u8server"))
 }
