@@ -39,6 +39,7 @@ loadIndividualExtension("all", "pornhub")
 loadIndividualExtension("all", "rouvideo")
 loadIndividualExtension("zh", "hanime1")
 loadIndividualExtension("zh", "xiaoxintv")
+loadIndividualExtension("all", "missav")
 
 /**
  * ===================================== COMMON CONFIGURATION ======================================
