@@ -1,4 +1,4 @@
-package eu.kanade.tachiyomi.animeextension.all.rouvideo
+package eu.kanade.tachiyomi.animeextension.all.rouvideo2
 
 import android.util.Base64
 import aniyomi.lib.m3u8server.M3u8ServerManager

@@ -5,8 +5,8 @@ plugins {
 }
 
 yuzono {
-    name = "RouVideo"
-    versionCode = 20
+    name = "RouVideo2"
+    versionCode = 21
     contentWarning = ContentWarning.NSFW
     libVersion = "16"
 
@@ -14,12 +14,6 @@ yuzono {
         name = "肉視頻"
         lang = "all"
         baseUrl = "https://rou.video"
-    }
-
-    deeplink {
-        host("rou.video")
-        path("/t/.*")
-        path("/v/.*")
     }
 }
 
