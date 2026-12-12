@@ -115,10 +115,16 @@ def main() -> int:
     apksigner = build_tool("apksigner")
     print(f"aapt={aapt} apksigner={apksigner}", flush=True)
 
+    skip = {p for p in (os.environ.get("STORE_SKIP_PKGS") or "").split(",") if p.strip()}
     entries = []
     copied_apks = []
     for info_file in ARTIFACTS.glob("**/keiyoushi-source-info.json"):
         info = json.loads(info_file.read_text(encoding="utf-8"))
+        if info.get("packageName") in skip:
+            # Built but kept out of the store: the upstream copy of this package is signed
+            # with a different key, so a store update could never install over it.
+            print(f"skip {info['packageName']} (STORE_SKIP_PKGS)", flush=True)
+            continue
         apk = pick_apk(info_file)
         if apk is None:
             print(f"no apk for {info_file}", flush=True)

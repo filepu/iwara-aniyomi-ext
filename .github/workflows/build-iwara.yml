@@ -43,7 +43,7 @@ jobs:
           KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
           ALIAS: ${{ secrets.ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :src:all:iwara:assembleRelease :src:all:pornhub:assembleRelease :src:all:rouvideo:assembleRelease :src:zh:hanime1:assembleRelease :src:zh:xiaoxintv:assembleRelease --stacktrace
+        run: ./gradlew :src:all:iwara:assembleRelease :src:all:pornhub:assembleRelease :src:all:rouvideo:assembleRelease :src:zh:hanime1:assembleRelease :src:zh:xiaoxintv:assembleRelease :src:all:missav:assembleRelease --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -95,6 +95,8 @@ jobs:
       - name: Build store index
         env:
           STORE_APK_ARTIFACTS: ${{ github.workspace }}/apk-artifacts
+          # Built for sideloading only: upstream ships the same package under another key.
+          STORE_SKIP_PKGS: eu.kanade.tachiyomi.animeextension.all.missav
         run: python3 src/.github/scripts/publish-store.py store
 
       - name: Push store

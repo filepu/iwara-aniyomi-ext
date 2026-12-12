@@ -54,7 +54,19 @@ abstract class MissAV :
         M3u8Integration(client)
     }
 
-    override fun popularAnimeRequest(page: Int) = GET("$baseUrl/en/today-hot?page=$page", docHeaders)
+    /**
+     * The site picks its language from the first path segment ("cn", "en", "ja", ...) and
+     * redirects to a rotating "/dm<number>/<locale>/" prefix. Without a segment the site
+     * falls back to 繁體中文. The old code hardcoded "en", which is why a normally working
+     * network still showed English.
+     */
+    private val locale: String
+        get() = preferences.getString(PREF_LOCALE, PREF_LOCALE_DEFAULT) ?: PREF_LOCALE_DEFAULT
+
+    private fun localized(path: String): String =
+        baseUrl.trimEnd('/') + (if (locale.isBlank()) "" else "/$locale") + path
+
+    override fun popularAnimeRequest(page: Int) = GET(localized("/today-hot?page=$page"), docHeaders)
 
     override fun popularAnimeParse(response: Response): AnimesPage {
         val document = response.asJsoup()
@@ -74,20 +86,23 @@ abstract class MissAV :
         return AnimesPage(entries, hasNextPage)
     }
 
-    override fun latestUpdatesRequest(page: Int) = GET("$baseUrl/en/new?page=$page", docHeaders)
+    override fun latestUpdatesRequest(page: Int) = GET(localized("/new?page=$page"), docHeaders)
 
     override fun latestUpdatesParse(response: Response) = popularAnimeParse(response)
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val url = baseUrl.toHttpUrl().newBuilder().apply {
             val genre = filters.firstInstanceOrNull<GenreList>()?.selected
+            val prefix = if (locale.isBlank()) "" else "$locale/"
             if (query.isNotEmpty()) {
-                addEncodedPathSegments("en/search")
+                addEncodedPathSegments("${prefix}search")
                 addPathSegment(query.trim())
             } else if (genre != null) {
+                // Genre routes are localized on the site itself (cn uses 中文 slugs), so the
+                // stored English route is kept instead of prefixing it with another language.
                 addEncodedPathSegments(genre)
             } else {
-                addEncodedPathSegments("en/new")
+                addEncodedPathSegments("${prefix}new")
             }
             filters.firstInstanceOrNull<SortFilter>()?.selected?.let {
                 addQueryParameter("sort", it)
@@ -178,7 +193,10 @@ abstract class MissAV :
     override fun animeDetailsParse(response: Response): SAnime {
         val document = response.asJsoup()
 
+        // The label row is localized ("Title" on English pages), so fall back to the first pair.
         val jpTitle = document.select("div.text-secondary span:contains(title) + span").text()
+            .ifBlank { document.selectFirst("div.text-secondary > span + span")?.text().orEmpty() }
+            .takeIf { it.length > 2 }.orEmpty()
         val siteCover = document.selectFirst("video.player")?.attr("abs:data-poster")
 
         return SAnime.create().apply {
@@ -200,7 +218,7 @@ abstract class MissAV :
                     .eachText()
                     .forEach { append("\n$it") }
             }
-            thumbnail_url = if (preferences.fetchHDCovers) {
+            thumbnail_url = if (preferences.fetchHDCovers && jpTitle.isNotBlank()) {
                 JavCoverFetcher.getCoverByTitle(jpTitle) ?: siteCover
             } else {
                 siteCover
@@ -244,6 +262,15 @@ abstract class MissAV :
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         screen.addListPreference(
+            key = PREF_LOCALE,
+            title = "站点语言",
+            entries = LOCALE_ENTRIES,
+            entryValues = LOCALE_VALUES,
+            default = PREF_LOCALE_DEFAULT,
+            summary = "%s",
+        )
+
+        screen.addListPreference(
             key = PREF_QUALITY,
             title = PREF_QUALITY_TITLE,
             entries = PREF_QUALITY_ENTRIES,
@@ -269,6 +296,17 @@ abstract class MissAV :
     }
 
     companion object {
+        private const val PREF_LOCALE = "site_locale"
+        private val PREF_LOCALE_DEFAULT = "cn"
+        private val LOCALE_ENTRIES = listOf(
+            "简体中文",
+            "繁體中文（站点默认）",
+            "English",
+            "日本語",
+            "한국어",
+        )
+        private val LOCALE_VALUES = listOf("cn", "", "en", "ja", "ko")
+
         private const val PREF_QUALITY = "preferred_quality"
         private const val PREF_QUALITY_TITLE = "Preferred quality"
         private val PREF_QUALITY_ENTRIES = listOf("720p", "480p", "360p")
