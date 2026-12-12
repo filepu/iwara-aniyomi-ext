@@ -276,17 +276,35 @@ abstract class RouVideo : AnimeHttpSource() {
         }.getOrDefault(endpoint)
 
         val quality = QUALITY_REGEX.find(resolved)?.groupValues?.get(1)?.let { "${it}p" } ?: "auto"
+
         val proxied = runCatching {
             m3u8Server.startServer()
+            // The local server routes anything under `/m3u8`, so giving the URL a real
+            // `.m3u8` leaf makes players that sniff by extension pick the HLS demuxer.
             m3u8Server.processM3u8Url(resolved, "$baseUrl/", videoHeaders["User-Agent"])
-        }.getOrNull()
+                ?.replace("/m3u8?", "/m3u8/stream.m3u8?")
+        }.getOrNull() ?: throw Exception("肉視頻：本地代理启动失败")
 
-        // If the proxy cannot start, hand the raw endpoint over anyway: some players
-        // manage to decode the plain playlist on their own.
-        val url = proxied ?: resolved
-        val label = if (proxied != null) "HLS $quality" else "HLS $quality（直连，可能无声）"
-        return listOf(Video(videoUrl = url, videoTitle = label, headers = videoHeaders))
+        // Open the proxied playlist ourselves first: if the server cannot reach the CDN or
+        // cannot unwrap the PNG wrapper the player would only report a useless generic
+        // "unrecognized file type", so surface the real reason instead.
+        playlistProblem(proxied)?.let { throw Exception("肉視頻：本地代理出错 —— $it") }
+
+        return listOf(Video(videoUrl = proxied, videoTitle = "HLS $quality", headers = videoHeaders))
     }
+
+    /** Returns null when [url] answers with an HLS playlist, otherwise a short reason. */
+    private fun playlistProblem(url: String): String? = runCatching {
+        client.newCall(GET(url)).execute().use { response ->
+            val body = response.body.string()
+            when {
+                !response.isSuccessful -> "HTTP ${response.code} ${body.take(120)}"
+                !body.trimStart().startsWith("#EXTM3U") ->
+                    "返回的不是 HLS（${response.header("Content-Type")}）：${body.take(120)}"
+                else -> null
+            }
+        }
+    }.getOrElse { it.message ?: it.javaClass.simpleName }
 
     /**
      * Pulls `{d:"<base64>",k:<shift>}` straight out of the page. Android's Pattern is strict
@@ -322,14 +340,14 @@ abstract class RouVideo : AnimeHttpSource() {
         "板块",
         arrayOf(
             "全部",
+            "AI短劇（剧集）",
+            "OnlyFans",
+            "全部劇集",
             "自拍流出",
             "國產AV",
             "探花",
             "日本",
             "麻豆傳媒",
-            "OnlyFans",
-            "AI短劇（剧集）",
-            "全部劇集",
             "中文字幕",
             "巨乳",
             "人妻",
@@ -355,7 +373,7 @@ abstract class RouVideo : AnimeHttpSource() {
 
     private class SortFilter : AnimeFilter.Select<String>(
         "排序",
-        arrayOf("最新", "最多观看", "最多喜欢"),
+        arrayOf("最多观看", "最新", "最多喜欢"),
     )
 
     private class TagFilter : AnimeFilter.Text("自定义标签（留空则用上面选的板块）")
@@ -367,13 +385,14 @@ abstract class RouVideo : AnimeHttpSource() {
         private const val BOARD_SERIES_AI = "AI短劇（剧集）"
         private const val SERIES_AI_TAG = "AI短劇"
 
+        /** Index order matches [SortFilter]; the first entry is the default. */
         private val SORTS = listOf(
-            SortOption("最新", videoOrder = "createdAt", seriesSort = "", searchSort = ""),
             SortOption("最多观看", videoOrder = "viewCount", seriesSort = "hot", searchSort = "viewCount:desc"),
+            SortOption("最新", videoOrder = "createdAt", seriesSort = "", searchSort = ""),
             SortOption("最多喜欢", videoOrder = "likeCount", seriesSort = "likes", searchSort = "likeCount:desc"),
         )
-        private val SORT_NEW = SORTS[0]
-        private val SORT_VIEWS = SORTS[1]
+        private val SORT_VIEWS = SORTS[0]
+        private val SORT_NEW = SORTS[1]
         private val EPISODE_REGEX = Regex("""第\s*(\d+)\s*集""")
         private val QUALITY_REGEX = Regex("""-(\d{3,4})/index""")
         private val VIEWS_REGEX = Regex("""([\d,.]+\s*[萬万]?)\s*次觀看""")
