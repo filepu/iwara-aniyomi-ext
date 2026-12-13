@@ -415,14 +415,33 @@ class M3u8HttpServer(
 
                 // Some hosts wrap the playlist in a PNG container (rou.video style).
                 val bytes = response.body.bytes()
-                val content = PngWrapper.unwrapOrSelf(bytes).toString(Charsets.UTF_8)
-                if (content.isBlank()) {
-                    Log.e(tag, "Empty M3U8 response body")
-                    throw UpstreamStatusException(502, url, "Empty response body")
+                val content = playlistText(bytes)
+                if (content != null) {
+                    Log.d(tag, "Successfully fetched M3U8 content")
+                    return@use content
                 }
 
-                Log.d(tag, "Successfully fetched M3U8 content")
-                content
+                // Not a playlist with the forwarded headers: retry with only UA/Referer.
+                // CDNs that sniff `Accept` or object to forwarded player headers answer
+                // with something that is neither HLS nor a PNG wrapper.
+                Log.w(tag, "Not a playlist (${signature(bytes)}), retrying with bare headers")
+                val bare = Request.Builder().url(url).apply {
+                    headers["user-agent"]?.let { header("User-Agent", it) }
+                    headers["referer"]?.let { header("Referer", it) }
+                }.build()
+                val retried = runCatching {
+                    client.newCall(bare).execute().use { r2 ->
+                        if (r2.isSuccessful) r2.body.bytes() else null
+                    }
+                }.getOrNull()
+                val retryText = retried?.let { playlistText(it) }
+                    ?: throw UpstreamStatusException(
+                        502,
+                        url,
+                        "Not a playlist: " + signature(retried ?: bytes),
+                    )
+                Log.d(tag, "Bare-header retry succeeded")
+                retryText
             }
         } catch (primary: UpstreamStatusException) {
             throw primary
@@ -457,6 +476,17 @@ class M3u8HttpServer(
             }
         }
     }
+
+    /** Returns the playlist text when [bytes] really are HLS (raw or PNG-wrapped). */
+    private fun playlistText(bytes: ByteArray): String? {
+        val text = PngWrapper.unwrapOrSelf(bytes).toString(Charsets.UTF_8).trimStart()
+        return text.takeIf { it.startsWith("#EXTM3U") }
+    }
+
+    private fun signature(bytes: ByteArray): String =
+        "len=${bytes.size} hex=" +
+            bytes.take(6).joinToString("") { "%02x".format(it) } +
+            " head=" + bytes.toString(Charsets.UTF_8).trimStart().take(40).replace("\n", " ")
 
     private fun copyRegion(src: ByteArray, off: Int, len: Int): ByteArray {
         if (off == 0 && len == src.size) return src

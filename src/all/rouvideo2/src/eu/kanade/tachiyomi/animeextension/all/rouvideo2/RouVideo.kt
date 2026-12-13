@@ -289,6 +289,23 @@ abstract class RouVideo : AnimeHttpSource() {
             log.append("endpoint=").append(endpoint).append('\n')
             log.append("resolved=").append(resolved).append('\n')
 
+            // What does the app's own HTTP client actually get for that playlist URL?
+            val direct = runCatching {
+                client.newCall(GET(resolved, videoHeaders)).execute().use { r ->
+                    val bytes = r.body.bytes()
+                    val head = unwrapPlaylist(bytes)
+                    buildString {
+                        append("code=").append(r.code)
+                        append(" ct=").append(r.header("Content-Type"))
+                        append(" enc=").append(r.header("Content-Encoding"))
+                        append(" len=").append(bytes.size)
+                        append(" hex=").append(bytes.take(8).joinToString(",") { (it.toInt() and 0xFF).toString(16) })
+                        append(" unwrap=").append(head ?: "none")
+                    }
+                }
+            }.getOrElse { "fetch err ${it.message}" }
+            log.append("direct=").append(direct).append('\n')
+
             val quality = QUALITY_REGEX.find(resolved)?.groupValues?.get(1)?.let { "${it}p" } ?: "auto"
 
             val proxied = runCatching {
@@ -346,6 +363,50 @@ abstract class RouVideo : AnimeHttpSource() {
             val uri = resolver.insert(collection, values) ?: return@runCatching
             resolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }
         }
+    }
+
+    /**
+     * Mirrors the bundled PNG-wrapper decoding so the diagnostic can tell apart "the CDN
+     * returned something else" from "the local proxy mangled it".
+     */
+    private fun unwrapPlaylist(data: ByteArray): String? {
+        fun readInt(at: Int): Int =
+            ((data[at].toInt() and 0xFF) shl 24) or
+                ((data[at + 1].toInt() and 0xFF) shl 16) or
+                ((data[at + 2].toInt() and 0xFF) shl 8) or
+                (data[at + 3].toInt() and 0xFF)
+
+        var pos = 8
+        while (pos + 8 <= data.size) {
+            val length = readInt(pos)
+            if (length < 0 || pos + 12 + length > data.size) return null
+            val type = readInt(pos + 4)
+            if (type == 0x726F7564) {
+                val at = pos + 8
+                val payload = data.copyOfRange(at + 1, at + length)
+                val text = runCatching {
+                    if (data[at].toInt() and 1 != 0) {
+                        val inflater = java.util.zip.Inflater()
+                        inflater.setInput(payload)
+                        val out = java.io.ByteArrayOutputStream(payload.size * 4)
+                        val buf = ByteArray(16384)
+                        while (!inflater.finished()) {
+                            val n = inflater.inflate(buf)
+                            if (n == 0) break
+                            out.write(buf, 0, n)
+                        }
+                        inflater.end()
+                        out.toByteArray().toString(Charsets.UTF_8)
+                    } else {
+                        payload.toString(Charsets.UTF_8)
+                    }
+                }.getOrNull() ?: return null
+                val firstLine = text.trimStart().lineSequence().firstOrNull()?.take(60)
+                return if (text.trimStart().startsWith("#EXTM3U")) "HLS[$firstLine]" else "notHLS[$firstLine]"
+            }
+            pos = pos + 12 + length
+        }
+        return null
     }
 
     /** Returns null when [url] answers with an HLS playlist, otherwise a short reason. */
