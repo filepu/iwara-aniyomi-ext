@@ -44,6 +44,7 @@ loadIndividualExtension("all", "huangguo")
 loadIndividualExtension("all", "mhh1")
 loadIndividualExtension("all", "we")
 loadIndividualExtension("all", "asmrone")
+loadIndividualExtension("all", "civitai")
 
 /**
  * ===================================== COMMON CONFIGURATION ======================================
