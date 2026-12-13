@@ -188,6 +188,11 @@ class AsmrOne(
 
     // ============================== 播放 ==============================
 
+    override fun seasonListRequest(anime: SAnime): Request =
+        throw UnsupportedOperationException("ASMR.one：没有分季")
+
+    override fun seasonListParse(response: Response): List<SAnime> = emptyList()
+
     override suspend fun getHosterList(episode: SEpisode): List<Hoster> = listOf(
         Hoster(hosterName = "ASMR.one", hosterUrl = episode.url),
     )
