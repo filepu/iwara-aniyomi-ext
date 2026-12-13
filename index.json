@@ -19,10 +19,10 @@
   {
     "name": "Aniyomi: Civitai",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.civitai",
-    "apk": "aniyomi-all.civitai-v16.2.apk",
+    "apk": "aniyomi-all.civitai-v16.3.apk",
     "lang": "all",
-    "code": 2,
-    "version": "16.2",
+    "code": 3,
+    "version": "16.3",
     "nsfw": 1,
     "sources": [
       {
