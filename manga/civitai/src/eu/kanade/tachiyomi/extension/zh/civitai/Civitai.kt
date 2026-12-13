@@ -12,6 +12,7 @@ import keiyoushi.annotation.Source
 import keiyoushi.utils.firstInstanceOrNull
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONObject
@@ -33,21 +34,33 @@ abstract class Civitai : HttpSource() {
 
     override val supportsLatest: Boolean get() = true
 
-    // civitai.red 的 TLS 有时会被中途掐断（connection closed），重试几次
+    // civitai.red 的 TLS 握手经常被中途掐断：强制 HTTP/1.1、每次新建连接、失败重试
     override val client: OkHttpClient = network.client.newBuilder()
+        .protocols(listOf(Protocol.HTTP_1_1))
         .addInterceptor(RetryInterceptor())
         .build()
 
     private class RetryInterceptor : Interceptor {
+        private var lastRequestAt = 0L
+
         override fun intercept(chain: Interceptor.Chain): Response {
+            val request = chain.request().newBuilder()
+                .header("Connection", "close")
+                .build()
             var attempt = 0
             while (true) {
                 attempt++
+                // 串行化并限速，避免详情/章节并发请求被中间盒掐断
+                synchronized(this) {
+                    val wait = MIN_INTERVAL_MS - (System.currentTimeMillis() - lastRequestAt)
+                    if (wait > 0) Thread.sleep(wait)
+                    lastRequestAt = System.currentTimeMillis()
+                }
                 try {
-                    return chain.proceed(chain.request())
+                    return chain.proceed(request)
                 } catch (e: IOException) {
-                    if (attempt >= 3) throw e
-                    Thread.sleep(300L * attempt)
+                    if (attempt >= 4) throw e
+                    Thread.sleep(1000L * attempt)
                 }
             }
         }
@@ -404,5 +417,6 @@ abstract class Civitai : HttpSource() {
 
     private companion object {
         private const val PAGE_SIZE = 20
+        private const val MIN_INTERVAL_MS = 900L
     }
 }
