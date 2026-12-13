@@ -1,6 +1,8 @@
 package eu.kanade.tachiyomi.animeextension.all.mhh1
 
 import android.text.Html
+import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -11,6 +13,9 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import keiyoushi.annotation.Source
+import keiyoushi.utils.addEditTextPreference
+import keiyoushi.utils.delegate
+import keiyoushi.utils.getPreferencesLazy
 import okhttp3.Headers
 import okhttp3.Request
 import okhttp3.Response
@@ -31,9 +36,37 @@ import java.net.URLEncoder
  *  - 全部数据都来自公开的 WordPress REST API (`/wp-json/wp/v2/posts`)，不需要登录态。
  */
 @Source
-abstract class MoeFantasy : AnimeHttpSource() {
+abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
     override val supportsLatest: Boolean = true
+
+    private val preferences by getPreferencesLazy()
+
+    /** 站点对非浏览器客户端会跳到 /sign，填了浏览器 Cookie 才能稳定过；留空也能用，但可能被拦。 */
+    private val cookiePref by preferences.delegate(PREF_COOKIE, "")
+
+    private fun apiHeaders(): Headers {
+        val builder = headers.newBuilder()
+        cookiePref.takeIf { it.isNotBlank() }?.let { builder.set("Cookie", it) }
+        return builder.build()
+    }
+
+    /** 被 sign 拦截时返回的是 HTML，而不是 JSON。 */
+    private fun bodyOf(response: Response): String {
+        val body = response.body.string()
+        if (body.trimStart().startsWith("<")) throw Exception(SIGN_MESSAGE)
+        return body
+    }
+
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        screen.addEditTextPreference(
+            key = PREF_COOKIE,
+            default = "",
+            title = "Cookie（可选）",
+            summary = "被站点浏览器验证页拦住时，粘一段登录后的 Cookie 进来",
+            dialogMessage = "浏览器打开 www.mhh1.com 登录后，复制整段 Cookie（含 wordpress_logged_in_…）",
+        )
+    }
 
     /** 站点的 WP REST API 挡非浏览器 UA（Cloudflare 会直接 403）。 */
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
@@ -61,12 +94,12 @@ abstract class MoeFantasy : AnimeHttpSource() {
     }
 
     override fun popularAnimeRequest(page: Int): Request =
-        GET(listUrl(page, 0, null, "modified"), headers)
+        GET(listUrl(page, 0, null, "modified"), apiHeaders())
 
     override fun popularAnimeParse(response: Response): AnimesPage = parseList(response)
 
     override fun latestUpdatesRequest(page: Int): Request =
-        GET(listUrl(page, 0, null, "date"), headers)
+        GET(listUrl(page, 0, null, "date"), apiHeaders())
 
     override fun latestUpdatesParse(response: Response): AnimesPage = parseList(response)
 
@@ -77,13 +110,14 @@ abstract class MoeFantasy : AnimeHttpSource() {
         } else {
             listUrl(page, board, query, "date")
         }
-        return GET(url, headers)
+        return GET(url, apiHeaders())
     }
 
     override fun searchAnimeParse(response: Response): AnimesPage = parseList(response)
 
     private fun parseList(response: Response): AnimesPage {
-        val array = runCatching { JSONArray(response.body.string()) }.getOrElse { JSONArray() }
+        val body = bodyOf(response)
+        val array = runCatching { JSONArray(body) }.getOrElse { JSONArray() }
         val animes = (0 until array.length()).mapNotNull { index ->
             array.optJSONObject(index)?.toSAnime()
         }
@@ -94,10 +128,11 @@ abstract class MoeFantasy : AnimeHttpSource() {
 
     // ============================== Details ==============================
 
-    override fun animeDetailsRequest(anime: SAnime): Request = GET(postUrl(anime.url), headers)
+    override fun animeDetailsRequest(anime: SAnime): Request = GET(postUrl(anime.url), apiHeaders())
 
     override fun animeDetailsParse(response: Response): SAnime {
-        val data = runCatching { JSONObject(response.body.string()) }.getOrNull()
+        val body = bodyOf(response)
+        val data = runCatching { JSONObject(body) }.getOrNull()
             ?: throw Exception("萌幻之乡：详情接口返回为空")
 
         val anime = data.toSAnime() ?: throw Exception("萌幻之乡：详情接口缺少编号")
@@ -107,10 +142,11 @@ abstract class MoeFantasy : AnimeHttpSource() {
         return anime
     }
 
-    override fun episodeListRequest(anime: SAnime): Request = GET(postUrl(anime.url), headers)
+    override fun episodeListRequest(anime: SAnime): Request = GET(postUrl(anime.url), apiHeaders())
 
     override fun episodeListParse(response: Response): List<SEpisode> {
-        val data = runCatching { JSONObject(response.body.string()) }.getOrNull() ?: return emptyList()
+        val body = bodyOf(response)
+        val data = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
         val html = data.optJSONObject("content")?.optString("rendered").orEmpty()
 
         val episodes = mediaUrls(html).mapIndexed { index, url ->
@@ -267,6 +303,10 @@ abstract class MoeFantasy : AnimeHttpSource() {
 
     companion object {
         private const val NAME = "萌幻之乡"
+        private const val PREF_COOKIE = "cookie"
+        private const val SIGN_MESSAGE =
+            "萌幻之乡：站点返回了浏览器验证页（/sign）。请在插件设置里填入浏览器 Cookie，或稍后再试。"
+
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/131.0.0.0 Mobile Safari/537.36"
