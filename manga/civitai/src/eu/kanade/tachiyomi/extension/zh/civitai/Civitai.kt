@@ -1,19 +1,17 @@
 package eu.kanade.tachiyomi.extension.zh.civitai
 
+import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
+import eu.kanade.tachiyomi.source.model.MangasPage
+import eu.kanade.tachiyomi.source.model.Page
+import eu.kanade.tachiyomi.source.model.SChapter
+import eu.kanade.tachiyomi.source.model.SManga
+import eu.kanade.tachiyomi.source.online.HttpSource
 import keiyoushi.annotation.Source
-import keiyoushi.network.Fetch
-import keiyoushi.network.get
-import keiyoushi.source.KeiSource
-import keiyoushi.source.model.MangasPage
-import keiyoushi.source.model.Page
-import keiyoushi.source.model.SChapter
-import keiyoushi.source.model.SManga
-import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.firstInstanceOrNull
-import kotlinx.serialization.json.JsonElement
-import org.json.JSONArray
+import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
 import java.net.URLEncoder
 
@@ -28,9 +26,9 @@ import java.net.URLEncoder
  * 一条作品 = 一个帖子的图集；剧集 = 1 章；页面 = 帖子里的全部图片。
  */
 @Source
-abstract class Civitai : KeiSource() {
+abstract class Civitai : HttpSource() {
 
-    override val supportsLatest = true
+    override val supportsLatest: Boolean get() = true
 
     // cursor 链：key -> 每页的 nextCursor（chain[i] 是第 i+1 页之后要用的 cursor）
     private val cursorChains = HashMap<String, MutableList<String>>()
@@ -39,25 +37,31 @@ abstract class Civitai : KeiSource() {
 
     // ============================== 列表 ==============================
 
-    override suspend fun getPopularMangaList(page: Int): MangasPage =
-        parseImages(fetchJson(feedUrl(page, "Most Reactions", "Week", null)))
+    override fun popularMangaRequest(page: Int): Request = GET(feedUrl(page, "Most Reactions", "Week"), headers)
 
-    override suspend fun getLatestMangaList(page: Int): MangasPage =
-        parseImages(fetchJson(feedUrl(page, "Newest", "AllTime", null)))
+    override fun popularMangaParse(response: Response): MangasPage = parseList(response)
 
-    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+    override fun latestUpdatesRequest(page: Int): Request = GET(feedUrl(page, "Newest", "AllTime"), headers)
+
+    override fun latestUpdatesParse(response: Response): MangasPage = parseList(response)
+
+    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
         val q = query.trim()
         val mode = filters.firstInstanceOrNull<SearchModeFilter>()?.toUri() ?: "model"
-        return if (mode == "user") {
-            parseImages(fetchJson(userFeedUrl(page, q)))
+        val url = if (mode == "user") userFeedUrl(page, q) else modelFeedUrl(page, q)
+        return GET(url, headers)
+    }
+
+    override fun searchMangaParse(response: Response): MangasPage {
+        val root = JSONObject(response.body.string())
+        return if (response.request.url.toString().contains("/api/v1/models")) {
+            parseModels(root)
         } else {
-            parseModels(fetchJson(modelFeedUrl(page, q)))
+            parseImages(root)
         }
     }
 
-    override fun getFilterList(data: JsonElement?): FilterList = FilterList(
-        SearchModeFilter(),
-    )
+    override fun getFilterList(): FilterList = FilterList(SearchModeFilter())
 
     private class SearchModeFilter : Filter.Select<String>(
         "搜索范围",
@@ -69,8 +73,8 @@ abstract class Civitai : KeiSource() {
     // ============================== URL ==============================
 
     @Synchronized
-    private fun feedUrl(page: Int, sort: String, period: String, query: String?): String {
-        val key = "video|$sort|$period|${query.orEmpty()}"
+    private fun feedUrl(page: Int, sort: String, period: String): String {
+        val key = "image|$sort|$period"
         val cursor = takeCursor(key, page)
         return buildString {
             append(baseUrl).append("/api/v1/images?limit=").append(PAGE_SIZE)
@@ -78,7 +82,6 @@ abstract class Civitai : KeiSource() {
             append("&sort=").append(enc(sort))
             append("&period=").append(period)
             append("&nsfw=X")
-            if (!query.isNullOrBlank()) append("&query=").append(enc(query))
             if (!cursor.isNullOrBlank()) append("&cursor=").append(enc(cursor))
         }
     }
@@ -126,11 +129,17 @@ abstract class Civitai : KeiSource() {
         if (chain.size == slot) chain.add(next) else chain[slot] = next
     }
 
+    private fun parseList(response: Response): MangasPage =
+        if (response.request.url.toString().contains("/api/v1/models")) {
+            parseModels(JSONObject(response.body.string()))
+        } else {
+            parseImages(JSONObject(response.body.string()))
+        }
+
     // ============================== 解析：图片流 ==============================
 
     private fun parseImages(root: JSONObject): MangasPage {
-        checkError(root)
-        val items = root.optJSONArray("items") ?: throw Exception("Civitai：接口返回异常")
+        val items = itemsOf(root)
         val list = ArrayList<SManga>()
         val seenPosts = HashSet<Long>()
         for (i in 0 until items.length()) {
@@ -148,20 +157,19 @@ abstract class Civitai : KeiSource() {
         val user = item.optString("username").ifBlank { "civitai" }
         val prompt = promptOf(item)
         val created = item.optString("createdAt").take(10)
-        return SManga(
-            url = "/api/v1/images?imageId=$id&nsfw=X",
-            title = if (prompt.isNotBlank()) prompt.take(60) else "$user · $created",
-            thumbnailUrl = thumbnailOf(item),
-            author = user,
-            artist = item.optString("baseModel").takeIf { it.isNotBlank() },
-            description = describe(item, id, user, prompt, created),
-            genres = listOfNotNull(
+        return SManga.create().apply {
+            url = "$baseUrl/api/v1/images?imageId=$id&nsfw=X"
+            title = if (prompt.isNotBlank()) prompt.take(60) else "$user · $created"
+            thumbnail_url = thumbnailOf(item)
+            author = user
+            artist = item.optString("baseModel").takeIf { it.isNotBlank() }
+            genre = listOfNotNull(
                 item.optString("type").takeIf { it.isNotBlank() },
                 item.optString("baseModel").takeIf { it.isNotBlank() },
                 item.optString("nsfwLevel").takeIf { it.isNotBlank() },
-            ),
-            initialized = false,
-        )
+            ).joinToString(", ").ifBlank { null }
+            description = describe(item, id, user, prompt, created)
+        }
     }
 
     private fun describe(item: JSONObject, mediaId: Int, user: String, prompt: String, created: String): String =
@@ -189,8 +197,7 @@ abstract class Civitai : KeiSource() {
     // ============================== 解析：模型搜索 ==============================
 
     private fun parseModels(root: JSONObject): MangasPage {
-        checkError(root)
-        val items = root.optJSONArray("items") ?: throw Exception("Civitai：接口返回异常")
+        val items = itemsOf(root)
         val list = ArrayList<SManga>(items.length())
         for (i in 0 until items.length()) {
             val item = items.optJSONObject(i) ?: continue
@@ -201,25 +208,23 @@ abstract class Civitai : KeiSource() {
     }
 
     private fun toModelManga(item: JSONObject): SManga {
-        val modelId = item.optInt("id")
         val type = item.optString("type")
         val versions = item.optJSONArray("modelVersions")
         val baseModel = versions?.optJSONObject(0)?.optString("baseModel").orEmpty()
         val creator = item.optJSONObject("creator")?.optString("username").orEmpty()
-        return SManga(
-            url = "/api/v1/models?ids=$modelId",
-            title = item.optString("name").ifBlank { "模型 $modelId" },
-            thumbnailUrl = modelCover(item),
-            author = creator,
-            artist = baseModel.takeIf { it.isNotBlank() },
-            description = modelDescribe(item),
-            genres = listOfNotNull(
+        return SManga.create().apply {
+            url = "$baseUrl/api/v1/models?ids=${item.optInt("id")}"
+            title = item.optString("name").ifBlank { "模型 ${item.optInt("id")}" }
+            thumbnail_url = modelCover(item)
+            author = creator
+            artist = baseModel.takeIf { it.isNotBlank() }
+            genre = listOfNotNull(
                 type.takeIf { it.isNotBlank() },
                 baseModel.takeIf { it.isNotBlank() },
                 "模型",
-            ),
-            initialized = false,
-        )
+            ).joinToString(", ")
+            description = modelDescribe(item)
+        }
     }
 
     private fun modelDescribe(item: JSONObject): String = buildString {
@@ -269,72 +274,71 @@ abstract class Civitai : KeiSource() {
 
     // ============================== 详情 / 章节 ==============================
 
-    override suspend fun getMangaUpdate(
-        manga: SManga,
-        chapters: List<SChapter>,
-        fetchDetails: Boolean,
-        fetchChapters: Boolean,
-    ): SMangaUpdate {
-        val root = fetchJson(baseUrl + manga.url)
-        checkError(root)
+    override fun mangaDetailsParse(response: Response): SManga {
+        val root = JSONObject(response.body.string())
         val item = root.optJSONArray("items")?.optJSONObject(0)
             ?: throw Exception("Civitai：找不到这个作品")
-        return if (item.has("modelVersions")) {
-            val updated = toModelManga(item).also { it.initialized = true }
-            SMangaUpdate(updated) {
-                if (fetchChapters) modelChapters(item) else emptyList()
-            }
-        } else {
-            val updated = toManga(item).also { it.initialized = true }
-            SMangaUpdate(updated) {
-                if (fetchChapters) imageChapters(item) else emptyList()
-            }
-        }
+        return if (item.has("modelVersions")) toModelManga(item) else toManga(item)
     }
 
-    private suspend fun imageChapters(item: JSONObject): List<SChapter> {
+    override fun chapterListParse(response: Response): List<SChapter> {
+        val root = JSONObject(response.body.string())
+        val item = root.optJSONArray("items")?.optJSONObject(0)
+            ?: throw Exception("Civitai：找不到这个作品")
+        return if (item.has("modelVersions")) modelChapters(item) else imageChapters(item)
+    }
+
+    private fun imageChapters(item: JSONObject): List<SChapter> {
         val id = item.optInt("id")
         val postId = item.optLong("postId", 0L)
         if (postId <= 0L) {
-            return listOf(SChapter(url = "/api/v1/images?imageId=$id&nsfw=X", name = "单图", chapterNumber = 1f))
+            return listOf(
+                SChapter.create().apply {
+                    url = "$baseUrl/api/v1/images?imageId=$id&nsfw=X"
+                    name = "单图"
+                    chapter_number = 1f
+                },
+            )
         }
         val count = runCatching {
-            fetchJson("$baseUrl/api/v1/images?postId=$postId&limit=100&nsfw=X")
-                .optJSONArray("items")?.length() ?: 1
+            val json = fetch("$baseUrl/api/v1/images?postId=$postId&limit=100&nsfw=X")
+            JSONObject(json).optJSONArray("items")?.length() ?: 1
         }.getOrDefault(1)
         return listOf(
-            SChapter(
-                url = "/api/v1/images?postId=$postId&limit=100&nsfw=X",
-                name = "图集 · $count 张",
-                chapterNumber = 1f,
-            ),
+            SChapter.create().apply {
+                url = "$baseUrl/api/v1/images?postId=$postId&limit=100&nsfw=X"
+                name = "图集 · $count 张"
+                chapter_number = 1f
+            },
         )
     }
 
     private fun modelChapters(model: JSONObject): List<SChapter> = listOf(
-        SChapter(
-            url = "/api/v1/models?ids=${model.optInt("id")}",
-            name = "样图",
-            chapterNumber = 1f,
-        ),
+        SChapter.create().apply {
+            url = "$baseUrl/api/v1/models?ids=${model.optInt("id")}"
+            name = "样图"
+            chapter_number = 1f
+        },
     )
 
-    override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val root = fetchJson(baseUrl + chapter.url)
-        checkError(root)
-        return if (chapter.url.contains("/models")) {
-            val model = root.optJSONArray("items")?.optJSONObject(0) ?: return emptyList()
-            modelImages(model).mapIndexed { index, url -> Page(index, url = url, imageUrl = url) }
+    override fun pageListParse(response: Response): List<Page> {
+        val root = JSONObject(response.body.string())
+        val items = root.optJSONArray("items") ?: return emptyList()
+        val isModel = response.request.url.toString().contains("/api/v1/models")
+        val urls = ArrayList<String>()
+        if (isModel) {
+            val model = items.optJSONObject(0) ?: return emptyList()
+            urls.addAll(modelImages(model))
         } else {
-            val items = root.optJSONArray("items") ?: return emptyList()
-            val urls = ArrayList<String>(items.length())
             for (i in 0 until items.length()) {
                 val u = items.optJSONObject(i)?.optString("url").orEmpty()
                 if (u.isNotBlank()) urls.add(u)
             }
-            urls.mapIndexed { index, url -> Page(index, url = url, imageUrl = url) }
         }
+        return urls.mapIndexed { index, url -> Page(index, url = url, imageUrl = url) }
     }
+
+    override fun imageUrlParse(response: Response): String = throw UnsupportedOperationException("图片地址已经随页面给出")
 
     private fun modelImages(model: JSONObject): List<String> {
         val out = ArrayList<String>()
@@ -353,13 +357,17 @@ abstract class Civitai : KeiSource() {
 
     // ============================== 工具 ==============================
 
-    private suspend fun fetchJson(url: String): JSONObject {
-        val body = client.get(url, Fetch.XHR).body.string()
-        return JSONObject(body)
+    private fun fetch(url: String): String {
+        val request = Request.Builder().url(url).headers(headers).build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw Exception("Civitai：接口 ${response.code}")
+            return response.body.string()
+        }
     }
 
-    private fun checkError(root: JSONObject) {
+    private fun itemsOf(root: JSONObject): org.json.JSONArray {
         if (root.has("error")) throw Exception("Civitai：接口报错（${root.optString("error").take(80)}）")
+        return root.optJSONArray("items") ?: throw Exception("Civitai：接口返回异常")
     }
 
     private fun thumbnailOf(item: JSONObject): String? {

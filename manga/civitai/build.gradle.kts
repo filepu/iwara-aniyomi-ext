@@ -6,7 +6,8 @@ plugins {
 
 keiyoushi {
     name = "Civitai"
-    versionCode = 1
+    versionCode = 2
+    libVersion = "1.4"
     contentWarning = ContentWarning.MIXED
 
     source {
