@@ -1,0 +1,328 @@
+package eu.kanade.tachiyomi.animeextension.all.mhh1
+
+import android.text.Html
+import eu.kanade.tachiyomi.animesource.model.AnimeFilter
+import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.SAnime
+import eu.kanade.tachiyomi.animesource.model.SEpisode
+import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import eu.kanade.tachiyomi.network.GET
+import keiyoushi.annotation.Source
+import okhttp3.Headers
+import okhttp3.Request
+import okhttp3.Response
+import org.json.JSONArray
+import org.json.JSONObject
+import org.jsoup.Jsoup
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
+
+/**
+ * mhh1.com (萌幻之乡) — a WordPress resource board (新番 / 游戏 / 漫画 / 图集 / 音乐 …).
+ *
+ * Worth knowing before reading the code:
+ *  - 这是资源站，帖子里给的是网盘 / PDF 包，没有在线播放也没有可翻页的漫画页。
+ *  - 所以这里做成「只读浏览」：列表 + 详情（简介、封面、板块）+ 帖子里的预览图 / 预览 GIF，
+ *    预览 GIF 可以直接当视频播放，其余图只能看一帧。
+ *  - 下载区由主题的未公开接口生成，还需要登录（部分要积分），不在这里处理；
+ *    想下载请用详情页右上角「在浏览器打开」原帖。
+ *  - 全部数据都来自公开的 WordPress REST API (`/wp-json/wp/v2/posts`)，不需要登录态。
+ */
+@Source
+abstract class MoeFantasy : AnimeHttpSource() {
+
+    override val supportsLatest: Boolean = true
+
+    /** 站点的 WP REST API 挡非浏览器 UA（Cloudflare 会直接 403）。 */
+    override fun headersBuilder(): Headers.Builder = super.headersBuilder()
+        .set("User-Agent", USER_AGENT)
+        .set("Referer", "$baseUrl/")
+        .set("Accept", "application/json, text/plain, */*")
+
+    override fun getFilterList(): AnimeFilterList = AnimeFilterList(
+        BoardFilter(),
+    )
+
+    // ============================== Catalogue ==============================
+
+    private fun listUrl(page: Int, board: Int, query: String?, orderBy: String): String = buildString {
+        append(baseUrl)
+        append("/wp-json/wp/v2/posts")
+        append("?page=").append(page)
+        append("&per_page=").append(PAGE_SIZE)
+        append("&orderby=").append(orderBy)
+        append("&order=desc")
+        if (board > 0) append("&categories=").append(board)
+        if (!query.isNullOrBlank()) append("&search=").append(encode(query))
+        append("&_embed=wp:featuredmedia")
+        append("&_fields=").append(FIELDS)
+    }
+
+    override fun popularAnimeRequest(page: Int): Request =
+        GET(listUrl(page, 0, null, "modified"), headers)
+
+    override fun popularAnimeParse(response: Response): AnimesPage = parseList(response)
+
+    override fun latestUpdatesRequest(page: Int): Request =
+        GET(listUrl(page, 0, null, "date"), headers)
+
+    override fun latestUpdatesParse(response: Response): AnimesPage = parseList(response)
+
+    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+        val board = boardOf(filters)
+        val url = if (query.isBlank()) {
+            listUrl(page, board, null, "date")
+        } else {
+            listUrl(page, board, query, "date")
+        }
+        return GET(url, headers)
+    }
+
+    override fun searchAnimeParse(response: Response): AnimesPage = parseList(response)
+
+    private fun parseList(response: Response): AnimesPage {
+        val array = runCatching { JSONArray(response.body.string()) }.getOrElse { JSONArray() }
+        val animes = (0 until array.length()).mapNotNull { index ->
+            array.optJSONObject(index)?.toSAnime()
+        }
+        val page = response.request.url.queryParameter("page")?.toIntOrNull() ?: 1
+        val total = response.headers["X-WP-TotalPages"]?.toIntOrNull() ?: page
+        return AnimesPage(animes, page < total)
+    }
+
+    // ============================== Details ==============================
+
+    override fun animeDetailsRequest(anime: SAnime): Request = GET(postUrl(anime.url), headers)
+
+    override fun animeDetailsParse(response: Response): SAnime {
+        val data = runCatching { JSONObject(response.body.string()) }.getOrNull()
+            ?: throw Exception("萌幻之乡：详情接口返回为空")
+
+        val anime = data.toSAnime() ?: throw Exception("萌幻之乡：详情接口缺少编号")
+        val html = data.optJSONObject("content")?.optString("rendered").orEmpty()
+        anime.description = buildDescription(html, data.optString("link"))
+        if (anime.thumbnail_url.isNullOrBlank()) anime.thumbnail_url = firstMedia(html)
+        return anime
+    }
+
+    override fun episodeListRequest(anime: SAnime): Request = GET(postUrl(anime.url), headers)
+
+    override fun episodeListParse(response: Response): List<SEpisode> {
+        val data = runCatching { JSONObject(response.body.string()) }.getOrNull() ?: return emptyList()
+        val html = data.optJSONObject("content")?.optString("rendered").orEmpty()
+
+        val episodes = mediaUrls(html).mapIndexed { index, url ->
+            SEpisode.create().apply {
+                this.url = url
+                name = "预览 ${index + 1}"
+                episode_number = (index + 1).toFloat()
+            }
+        }
+
+        // Aniyomi 把传过去的顺序当作 sourceOrder，默认排序从尾部往前取，
+        // 所以倒着传，显示时才是「预览 1」在最上面。
+        return episodes.sortedByDescending { it.episode_number }
+    }
+
+    // ============================== Playback ==============================
+
+    override fun seasonListRequest(anime: SAnime): Request =
+        throw UnsupportedOperationException("萌幻之乡：没有分季")
+
+    override fun seasonListParse(response: Response): List<SAnime> = emptyList()
+
+    override suspend fun getHosterList(episode: SEpisode): List<Hoster> = listOf(
+        Hoster(hosterName = NAME, hosterUrl = episode.url),
+    )
+
+    // Unused: getHosterList / getVideoList 直接接管播放流程。
+    override fun hosterListParse(response: Response): List<Hoster> =
+        throw UnsupportedOperationException("萌幻之乡：预览图不走解析流程")
+
+    override fun videoListParse(response: Response, hoster: Hoster): List<Video> =
+        throw UnsupportedOperationException("萌幻之乡：预览图不走解析流程")
+
+    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+        val url = hoster.hosterUrl
+        if (url.isBlank()) throw Exception("萌幻之乡：这一项没有预览地址")
+        return listOf(Video(videoUrl = url, videoTitle = titleOf(url), headers = headers))
+    }
+
+    // ============================== Helpers ==============================
+
+    private fun postUrl(url: String): String =
+        "$baseUrl/wp-json/wp/v2/posts/${idOf(url)}?_embed=wp:featuredmedia&_fields=$DETAIL_FIELDS"
+
+    private fun JSONObject.toSAnime(): SAnime? {
+        val id = optInt("id", 0)
+        if (id <= 0) return null
+
+        val html = optJSONObject("content")?.optString("rendered").orEmpty()
+        val title = plain(optJSONObject("title")?.optString("rendered")).ifBlank { "无标题" }
+
+        return SAnime.create().apply {
+            setUrlWithoutDomain("/$id")
+            this.title = title
+            thumbnail_url = coverOf(this@toSAnime) ?: firstImage(html)
+            description = plain(optJSONObject("excerpt")?.optString("rendered"))
+            genre = categoriesOf(this@toSAnime).joinToString(", ").ifBlank { null }
+            status = SAnime.COMPLETED
+            date_upload = dateOf(optString("date"))
+        }
+    }
+
+    private fun coverOf(post: JSONObject): String? {
+        val media = post.optJSONObject("_embedded")
+            ?.optJSONArray("wp:featuredmedia")
+            ?.optJSONObject(0)
+        return media?.optString("source_url")?.takeIf { it.isNotBlank() }
+            ?: media?.optJSONObject("media_details")
+                ?.optJSONObject("sizes")
+                ?.optJSONObject("full")
+                ?.optString("source_url")
+                ?.takeIf { it.isNotBlank() }
+    }
+
+    private fun categoriesOf(post: JSONObject): List<String> {
+        val ids = post.optJSONArray("categories") ?: return emptyList()
+        return (0 until ids.length()).mapNotNull { CATEGORY_NAMES[ids.optInt(it, 0)] }.distinct()
+    }
+
+    /** 帖子里的预览图 / 预览 GIF / 预览视频，按出现顺序去重。 */
+    private fun mediaUrls(html: String): List<String> {
+        if (html.isBlank()) return emptyList()
+        val doc = runCatching { Jsoup.parse(html) }.getOrNull() ?: return emptyList()
+
+        val urls = mutableListOf<String>()
+        doc.select("img[src]").forEach { element ->
+            val url = element.absUrl("src").ifBlank { element.attr("src") }
+            if (isMedia(url)) urls.add(url)
+        }
+        doc.select("a[href]").forEach { element ->
+            val url = element.absUrl("href").ifBlank { element.attr("href") }
+            if (isPlayable(url)) urls.add(url)
+        }
+        return urls.distinct()
+    }
+
+    private fun firstImage(html: String): String? {
+        if (html.isBlank()) return null
+        val match = IMG_REGEX.find(html) ?: return null
+        val url = match.groupValues[1]
+        return url.takeIf { it.startsWith("http") && isMedia(it) }
+    }
+
+    private fun firstMedia(html: String): String? = mediaUrls(html).firstOrNull()
+
+    private fun isMedia(url: String): Boolean =
+        MEDIA_EXTENSIONS.any { url.contains(it, ignoreCase = true) }
+
+    private fun isPlayable(url: String): Boolean =
+        PLAYABLE_EXTENSIONS.any { url.contains(it, ignoreCase = true) }
+
+    private fun titleOf(url: String): String = when {
+        url.contains(".gif", true) -> "预览 GIF"
+        url.contains(".mp4", true) || url.contains(".webm", true) -> "预览视频"
+        else -> "预览图"
+    }
+
+    private fun buildDescription(html: String, link: String): String {
+        val text = plain(html)
+        val body = if (text.length > DESCRIPTION_LIMIT) {
+            text.take(DESCRIPTION_LIMIT) + "…"
+        } else {
+            text
+        }
+        return buildString {
+            append(body)
+            if (link.isNotBlank()) {
+                append("\n\n原帖：").append(link)
+            }
+            append("\n（下载链接在站点里，需要登录后自行获取）")
+        }.trim()
+    }
+
+    private fun plain(html: String?): String {
+        if (html.isNullOrBlank()) return ""
+        val text = runCatching {
+            Html.fromHtml(html, Html.FROM_HTML_MODE_LEGACY).toString()
+        }.getOrElse { html }
+        return text
+            .replace(Regex("""(?:[.。]\s*){3,}"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    private fun dateOf(date: String): Long {
+        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT)
+        format.timeZone = TimeZone.getTimeZone("Asia/Shanghai")
+        return runCatching { format.parse(date)?.time ?: 0L }.getOrDefault(0L)
+    }
+
+    private fun boardOf(filters: AnimeFilterList): Int {
+        val index = (filters.getOrNull(0) as? BoardFilter)?.state ?: 0
+        return BOARD_IDS.getOrNull(index) ?: 0
+    }
+
+    private fun idOf(url: String): String = url.trim('/').substringAfterLast('/')
+
+    private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
+
+    private class BoardFilter : AnimeFilter.Select<String>("板块", BOARD_NAMES)
+
+    companion object {
+        private const val NAME = "萌幻之乡"
+        private const val USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
+                "Chrome/131.0.0.0 Mobile Safari/537.36"
+        private const val PAGE_SIZE = 20
+        private const val DESCRIPTION_LIMIT = 1500
+
+        // `_links` 必须一起要，否则 WP 不会把 `_embedded.wp:featuredmedia` 塞进来；
+        // `content` 也在列表里取一份，很多帖子没有特色图，用正文第一张图当封面。
+        private const val FIELDS = "id,link,title,date,excerpt,content,featured_media,categories,_links,_embedded"
+        private const val DETAIL_FIELDS = "id,link,title,date,content,excerpt,featured_media,categories,_links,_embedded"
+
+        private val IMG_REGEX = Regex("""<img[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        private val MEDIA_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".webm")
+        private val PLAYABLE_EXTENSIONS = listOf(".gif", ".mp4", ".webm", ".m3u8")
+
+        /** Index order matches [BOARD_IDS]; 0 = 全部板块。 */
+        private val BOARD_NAMES = arrayOf(
+            "全部", "新番动画", "连载新番", "完结新番", "OVA/剧场版", "2.5D/3D动画", "3D同人动画",
+            "里番合集", "MMD", "图集（R18）", "画集", "萌图壁纸", "pixiv", "P站周榜",
+            "漫画单行本", "漫画同人本", "汉化漫画", "正常向漫画", "游戏", "3D游戏",
+            "汉化GAL", "未汉化GAL", "RPG/养成/SLG", "轻小说", "音乐", "同人声音", "动画音乐",
+            "Cosplay", "AI分区",
+        )
+
+        private val BOARD_IDS = intArrayOf(
+            0, 3, 31, 32, 33, 498, 1639,
+            61, 777, 8467, 564, 26, 766, 433,
+            63, 64, 563, 4, 5, 82,
+            551, 552, 73, 170, 6, 14, 23,
+            24, 234,
+        )
+
+        /** Category id -> display name, shared by the board filter and [categoriesOf]. */
+        private val CATEGORY_NAMES = mapOf(
+            3 to "新番动画", 31 to "连载新番", 32 to "完结新番", 33 to "OVA/剧场版",
+            498 to "2.5D/3D动画", 1639 to "3D同人动画", 61 to "里番合集", 59 to "最新里番",
+            777 to "MMD", 34 to "MV/PV/特典", 35 to "BDRIP/DVDRIP",
+            8467 to "图集（R18）", 564 to "画集", 26 to "萌图壁纸", 766 to "pixiv", 433 to "P站周榜",
+            63 to "漫画单行本", 64 to "漫画同人本", 563 to "汉化漫画", 4 to "正常向漫画",
+            18 to "未汉化漫画", 58 to "和谐物",
+            5 to "游戏", 82 to "3D游戏", 551 to "汉化GAL", 552 to "未汉化GAL",
+            73 to "RPG/养成/SLG", 1448 to "新作介绍", 3824 to "下月新作介绍", 30 to "游戏CG",
+            170 to "轻小说", 1587 to "完本", 1588 to "连载中",
+            6 to "音乐", 14 to "同人声音", 23 to "动画音乐", 162 to "游戏音乐", 21 to "精选推荐",
+            24 to "Cosplay", 13 to "三次元", 1 to "手办/周边", 234 to "AI分区",
+            18812 to "AI图片", 18811 to "AI视频", 18810 to "AI技术分享",
+        )
+    }
+}
