@@ -2,10 +2,10 @@
   {
     "name": "Aniyomi: AsmrOne",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.asmrone",
-    "apk": "aniyomi-all.asmrone-v16.1.apk",
+    "apk": "aniyomi-all.asmrone-v16.2.apk",
     "lang": "all",
-    "code": 1,
-    "version": "16.1",
+    "code": 2,
+    "version": "16.2",
     "nsfw": 1,
     "sources": [
       {
