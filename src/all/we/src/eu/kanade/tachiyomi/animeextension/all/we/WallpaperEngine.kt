@@ -28,11 +28,13 @@ import java.util.Locale
  * 所以这里不提供播放；点「在浏览器打开」会进入 Steam 作品页订阅下载。
  */
 @Source
-class WallpaperEngine : AnimeHttpSource() {
+class WallpaperEngine(
+    override val lang: String,
+    override val id: Long,
+) : AnimeHttpSource() {
 
     override val name = "小红车工坊"
     override val baseUrl = "https://steamcommunity.com"
-    override val lang = "zh"
     override val supportsLatest = true
 
     // ============================== 列表 ==============================
