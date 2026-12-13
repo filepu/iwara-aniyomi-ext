@@ -43,7 +43,7 @@ jobs:
           KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
           ALIAS: ${{ secrets.ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :src:all:iwara:assembleRelease :src:all:pornhub:assembleRelease :src:all:rouvideo2:assembleRelease :src:zh:hanime1:assembleRelease :src:zh:xiaoxintv:assembleRelease :src:all:missav:assembleRelease :src:all:huangguo:assembleRelease :src:all:mhh1:assembleRelease :src:all:we:assembleRelease --stacktrace
+        run: ./gradlew :src:all:iwara:assembleRelease :src:all:pornhub:assembleRelease :src:all:rouvideo2:assembleRelease :src:zh:hanime1:assembleRelease :src:zh:xiaoxintv:assembleRelease :src:all:missav:assembleRelease :src:all:huangguo:assembleRelease :src:all:mhh1:assembleRelease :src:all:we:assembleRelease :src:all:asmrone:assembleRelease --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
