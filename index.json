@@ -1,5 +1,22 @@
 [
   {
+    "name": "Aniyomi: AsmrOne",
+    "pkg": "eu.kanade.tachiyomi.animeextension.all.asmrone",
+    "apk": "aniyomi-all.asmrone-v16.1.apk",
+    "lang": "all",
+    "code": 1,
+    "version": "16.1",
+    "nsfw": 1,
+    "sources": [
+      {
+        "name": "ASMR.one",
+        "lang": "zh",
+        "id": "8921675640556626578",
+        "baseUrl": "https://asmr.one"
+      }
+    ]
+  },
+  {
     "name": "Aniyomi: HuangGuo",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.huangguo",
     "apk": "aniyomi-all.huangguo-v16.3.apk",
