@@ -365,48 +365,13 @@ abstract class RouVideo : AnimeHttpSource() {
         }
     }
 
-    /**
-     * Mirrors the bundled PNG-wrapper decoding so the diagnostic can tell apart "the CDN
-     * returned something else" from "the local proxy mangled it".
-     */
+    /** Decodes the PNG wrapper so the diagnostic can tell a broken CDN answer apart. */
     private fun unwrapPlaylist(data: ByteArray): String? {
-        fun readInt(at: Int): Int =
-            ((data[at].toInt() and 0xFF) shl 24) or
-                ((data[at + 1].toInt() and 0xFF) shl 16) or
-                ((data[at + 2].toInt() and 0xFF) shl 8) or
-                (data[at + 3].toInt() and 0xFF)
-
-        var pos = 8
-        while (pos + 8 <= data.size) {
-            val length = readInt(pos)
-            if (length < 0 || pos + 12 + length > data.size) return null
-            val type = readInt(pos + 4)
-            if (type == 0x726F7564) {
-                val at = pos + 8
-                val payload = data.copyOfRange(at + 1, at + length)
-                val text = runCatching {
-                    if (data[at].toInt() and 1 != 0) {
-                        val inflater = java.util.zip.Inflater()
-                        inflater.setInput(payload)
-                        val out = java.io.ByteArrayOutputStream(payload.size * 4)
-                        val buf = ByteArray(16384)
-                        while (!inflater.finished()) {
-                            val n = inflater.inflate(buf)
-                            if (n == 0) break
-                            out.write(buf, 0, n)
-                        }
-                        inflater.end()
-                        out.toByteArray().toString(Charsets.UTF_8)
-                    } else {
-                        payload.toString(Charsets.UTF_8)
-                    }
-                }.getOrNull() ?: return null
-                val firstLine = text.trimStart().lineSequence().firstOrNull()?.take(60)
-                return if (text.trimStart().startsWith("#EXTM3U")) "HLS[$firstLine]" else "notHLS[$firstLine]"
-            }
-            pos = pos + 12 + length
-        }
-        return null
+        val text = runCatching {
+            aniyomi.lib.m3u8server.PngWrapper.unwrapOrSelf(data).toString(Charsets.UTF_8)
+        }.getOrNull() ?: return null
+        val firstLine = text.trimStart().lineSequence().firstOrNull()?.take(60)
+        return if (text.trimStart().startsWith("#EXTM3U")) "HLS[$firstLine]" else "notHLS[$firstLine]"
     }
 
     /** Returns null when [url] answers with an HLS playlist, otherwise a short reason. */
