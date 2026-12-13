@@ -17,6 +17,23 @@
     ]
   },
   {
+    "name": "Aniyomi: Civitai",
+    "pkg": "eu.kanade.tachiyomi.animeextension.all.civitai",
+    "apk": "aniyomi-all.civitai-v16.1.apk",
+    "lang": "all",
+    "code": 1,
+    "version": "16.1",
+    "nsfw": 1,
+    "sources": [
+      {
+        "name": "Civitai 视频",
+        "lang": "zh",
+        "id": "2440011512482985139",
+        "baseUrl": "https://civitai.red"
+      }
+    ]
+  },
+  {
     "name": "Aniyomi: HuangGuo",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.huangguo",
     "apk": "aniyomi-all.huangguo-v16.3.apk",
