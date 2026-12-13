@@ -1,5 +1,22 @@
 [
   {
+    "name": "Aniyomi: HuangGuo",
+    "pkg": "eu.kanade.tachiyomi.animeextension.all.huangguo",
+    "apk": "aniyomi-all.huangguo-v16.1.apk",
+    "lang": "all",
+    "code": 1,
+    "version": "16.1",
+    "nsfw": 1,
+    "sources": [
+      {
+        "name": "黄果短剧",
+        "lang": "zh",
+        "id": "8832358378132510664",
+        "baseUrl": "https://huangguoai.com"
+      }
+    ]
+  },
+  {
     "name": "Aniyomi: Iwara",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.iwara",
     "apk": "aniyomi-all.iwara-v16.6.apk",
