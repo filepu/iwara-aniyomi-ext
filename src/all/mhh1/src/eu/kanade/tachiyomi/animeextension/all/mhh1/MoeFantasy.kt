@@ -1,6 +1,11 @@
 package eu.kanade.tachiyomi.animeextension.all.mhh1
 
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.text.Html
+import android.widget.Toast
+import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
@@ -85,60 +90,99 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
             key = PREF_SIGN_URL,
             default = "",
             title = "签到地址（可选）",
-            summary = "留空则自动找页面上的签到按钮；找不到就填浏览器里签到按钮的链接",
-            dialogMessage = "形如 https://www.mhh1.com/wp-admin/admin-ajax.php?action=xxxxxxxx",
+            summary = "默认已内置，一般不用填；站点换地址或被拦时再改",
+            dialogMessage = "形如 https://www.mhh1.com/wp-admin/admin-ajax.php?action=xxxxxxxx&type=goSign",
+        )
+        screen.addPreference(
+            Preference(screen.context).apply {
+                title = "立即签到"
+                summary = "手动签一次，结果会弹提示"
+                setOnPreferenceClickListener {
+                    signNow()
+                    true
+                }
+            },
         )
     }
 
+    // ============================== 签到 ==============================
+
     /**
-     * 签到是登录后首页上的一个按钮。这里抓「今天第一次刷列表」这个时机，
-     * 带上 Cookie 打开首页 / 账户页，找到那个签到按钮并访问它的链接（只做一次）。
+     * 签到 = 带 Cookie 请求 `admin-ajax.php?action=<goSign>&type=goSign&_nonce=<nonce>`。
+     * action 是站点固定的，nonce 是会话相关、会过期，所以每次先从页面里抓一个新的 nonce，
+     * 抓不到就直接用上次的地址试。
      */
-    private fun maybeDailySign() {
-        if (!autoSignPref || cookiePref.isBlank()) return
-        val today = System.currentTimeMillis() / DAY_MS
-        if (lastSignPref == today) return
-        if (runCatching { performSign() }.getOrDefault(false)) {
-            lastSignPref = today
+    private fun performSign(): String? {
+        val endpoint = signUrlPref.trim().takeIf { it.startsWith("http") } ?: SIGN_ENDPOINT
+        val attempts = nonceCandidates().map { nonce ->
+            if (nonce == null) endpoint else withNonce(endpoint, nonce)
+        }.distinct()
+
+        for (url in attempts) {
+            val body = runCatching { requestWithCookie(url) }.getOrNull() ?: continue
+            val json = runCatching { JSONObject(body) }.getOrNull() ?: continue
+            val msg = json.optString("msg")
+            if (json.optInt("code", -1) == 0) return msg.ifBlank { "签到成功" }
+            if (msg.contains("已签到") || msg.contains("已簽到") || msg.contains("已经签到")) return msg
         }
-    }
-
-    private fun performSign(): Boolean {
-        val manual = signUrlPref.trim()
-        if (manual.startsWith("http")) {
-            return looksSigned(requestWithCookie(manual))
-        }
-
-        for (page in listOf("$baseUrl/", "$baseUrl/account")) {
-            val html = client.newCall(GET(page, apiHeaders())).execute().use { it.body.string() }
-            val hasButton = html.contains("签到") || html.contains("簽到")
-            if (!hasButton) continue
-
-            val document = Jsoup.parse(html, baseUrl)
-            val button = document.select("a[href], [data-url], [data-href], [data-action]").firstOrNull { element ->
-                val label = element.text()
-                (label.contains("签到") || label.contains("簽到")) &&
-                    (element.absUrl("href").isNotBlank() || element.attr("data-url").isNotBlank() ||
-                        element.attr("data-action").isNotBlank())
-            } ?: continue
-
-            val raw = button.absUrl("href").ifBlank {
-                button.attr("data-url").ifBlank { button.attr("data-action") }
-            }
-            if (raw.isBlank()) continue
-            val url = if (raw.startsWith("http")) raw else "$baseUrl/${raw.trimStart('/')}"
-
-            if (looksSigned(requestWithCookie(url))) return true
-        }
-        return false
+        return null
     }
 
     private fun requestWithCookie(url: String): String =
         client.newCall(GET(url, apiHeaders())).execute().use { it.body.string() }
 
-    private fun looksSigned(body: String): Boolean = body.contains("\"success\":true") ||
-        body.contains("\"status\":1") || body.contains("已签到") || body.contains("簽到成功") ||
-        body.contains("签到成功") || body.contains("\"code\":0")
+    private fun withNonce(url: String, nonce: String): String =
+        if (url.contains("_nonce=")) {
+            url.replace(Regex("""_nonce=[0-9a-fA-F]+"""), "_nonce=$nonce")
+        } else {
+            "$url&_nonce=$nonce"
+        }
+
+    /** 首页 / 账户页里能抓到的 nonce（可能有好几个，逐个试），最后再试不带 nonce。 */
+    private fun nonceCandidates(): List<String?> {
+        val nonces = mutableListOf<String>()
+        for (page in listOf("$baseUrl/", "$baseUrl/account")) {
+            val html = runCatching { requestWithCookie(page) }.getOrNull() ?: continue
+            NONCE_REGEX.findAll(html).forEach { match ->
+                val nonce = match.groupValues[1]
+                if (nonce.isNotBlank() && !nonces.contains(nonce)) nonces.add(nonce)
+            }
+            if (nonces.size >= 6) break
+        }
+        return if (nonces.isEmpty()) listOf(null) else nonces.take(6).map { it as String? } + listOf(null)
+    }
+
+    private fun maybeDailySign() {
+        if (!autoSignPref || cookiePref.isBlank()) return
+        val today = System.currentTimeMillis() / DAY_MS
+        if (lastSignPref == today) return
+        val message = runCatching { performSign() }.getOrNull()
+        if (message != null) {
+            lastSignPref = today
+            toast("签到：$message")
+        }
+    }
+
+    private fun signNow() {
+        toast("正在签到…")
+        Thread {
+            val message = runCatching { performSign() }.getOrNull()
+            toast(message?.let { "签到：$it" } ?: "签到失败：请检查 Cookie 是否有效，或签到地址是否过期")
+        }.start()
+    }
+
+    private fun toast(message: String) {
+        val context = try {
+            Class.forName("android.app.ActivityThread")
+                .getMethod("currentApplication")
+                .invoke(null) as? Context
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        }
+    }
 
     /** 站点的 WP REST API 挡非浏览器 UA（Cloudflare 会直接 403）。 */
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
@@ -416,6 +460,9 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         private const val PREF_AUTO_SIGN = "auto_sign"
         private const val PREF_LAST_SIGN = "last_sign_day"
         private const val PREF_SIGN_URL = "sign_url"
+        private const val SIGN_ENDPOINT =
+            "https://www.mhh1.com/wp-admin/admin-ajax.php?action=9f9fa05823795c1c74e8c27e8d5e6930&type=goSign"
+        private val NONCE_REGEX = Regex("""_nonce=([0-9a-fA-F]{6,20})""")
         private const val DAY_MS = 86_400_000L
         private const val SIGN_MESSAGE =
             "萌幻之乡：站点返回了浏览器验证页（/sign）。请在插件设置里填入浏览器 Cookie，或稍后再试。"
