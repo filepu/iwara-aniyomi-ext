@@ -1,5 +1,9 @@
 package eu.kanade.tachiyomi.animeextension.all.asmrone
 
+import android.text.InputType
+import androidx.preference.Preference
+import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -10,67 +14,170 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import keiyoushi.annotation.Source
+import keiyoushi.utils.addEditTextPreference
+import keiyoushi.utils.delegate
+import keiyoushi.utils.getPreferencesLazy
 import okhttp3.Headers
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.Locale
+import kotlin.random.Random
 
 /**
  * asmr.one（ASMR 音声站，内容来自 DLsite / 同人音声）。
  *
- * 数据全部走公开 API：
- *  - 列表 / 搜索：`/api/works`、`/api/search/{关键词}`
+ * 全部走公开接口：
+ *  - 列表：`/api/works`
+ *  - 搜索：`/api/search/{关键词}`（标题、标签、声优都能命中）
  *  - 详情：`/api/work/{id}`
- *  - 音轨：`/api/tracks/{id}`，每条音轨自带 `mediaStreamUrl` 直链（支持 Range），
- *    所以不需要登录也能播放。
+ *  - 音轨：`/api/tracks/{id}`，每条自带 `mediaStreamUrl` 直链（支持 Range）
+ *  - 收藏：`/api/review`（需要登录态，设置里填账号密码或 Token）
  *
- * Aniyomi 播放器是 ExoPlayer，音频文件能直接播（画面是黑的，声音正常）。
+ * 注意：asmr.one 的网页被 Cloudflare 挡着，所以详情请求走 API，
+ * 「在浏览器打开」才用网页地址；接口本身不需要登录也能读。
  */
 @Source
 class AsmrOne(
     override val lang: String,
     override val id: Long,
-) : AnimeHttpSource() {
+) : AnimeHttpSource(), ConfigurableAnimeSource {
 
     override val name = "ASMR.one"
     override val baseUrl = "https://asmr.one"
     override val supportsLatest = true
 
+    private val preferences by getPreferencesLazy()
+    private val tokenPref by preferences.delegate(PREF_TOKEN, "")
+    private val userPref by preferences.delegate(PREF_USER, "")
+    private val passPref by preferences.delegate(PREF_PASS, "")
+
+    // ============================== 设置 ==============================
+
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        screen.addEditTextPreference(
+            key = PREF_USER,
+            default = "",
+            title = "asmr.one 账号",
+            summary = "只在用「我的收藏」时才会用到，不填也能看列表",
+            inputType = InputType.TYPE_CLASS_TEXT,
+        )
+        screen.addEditTextPreference(
+            key = PREF_PASS,
+            default = "",
+            title = "asmr.one 密码",
+            summary = "只保存在本机插件设置里；登录成功后会缓存 Token",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        )
+        screen.addEditTextPreference(
+            key = PREF_TOKEN,
+            default = "",
+            title = "Token（可选）",
+            summary = "有就直接用，比账号密码优先；登录成功会自动写进来",
+            inputType = InputType.TYPE_CLASS_TEXT,
+        )
+        screen.addPreference(
+            Preference(screen.context).apply {
+                title = "清除已缓存的 Token"
+                summary = "换账号或登录失效时点一下"
+                setOnPreferenceClickListener {
+                    tokenPref = ""
+                    true
+                }
+            },
+        )
+    }
+
+    private fun loginToken(): String {
+        tokenPref.takeIf { it.isNotBlank() }?.let { return it }
+        val user = userPref.trim()
+        val pass = passPref
+        if (user.isEmpty() || pass.isEmpty()) {
+            throw Exception("「我的收藏」要先登录：到插件设置里填 asmr.one 账号密码，或直接粘贴 Token")
+        }
+        val payload = JSONObject().put("name", user).put("password", pass).toString()
+        val request = Request.Builder()
+            .url("$API/auth/me")
+            .post(payload.toRequestBody(JSON_MEDIA))
+            .headers(headers)
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw Exception("ASMR.one 登录失败（${response.code}），账号或密码不对")
+            }
+            val token = JSONObject(response.body.string()).optString("token")
+            if (token.isBlank()) throw Exception("ASMR.one 登录成功但没拿到 Token")
+            tokenPref = token
+            return token
+        }
+    }
+
     // ============================== 列表 ==============================
 
     override fun popularAnimeRequest(page: Int): Request =
-        GET("$API/works?order=dl_count&sort=desc&page=$page&pageSize=20&subtitle=0", headers)
+        GET(worksUrl(page, "dl_count", false), headers)
 
     override fun popularAnimeParse(response: Response): AnimesPage = parseList(response)
 
     override fun latestUpdatesRequest(page: Int): Request =
-        GET("$API/works?order=release&sort=desc&page=$page&pageSize=20&subtitle=0", headers)
+        GET(worksUrl(page, "release", false), headers)
 
     override fun latestUpdatesParse(response: Response): AnimesPage = parseList(response)
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val order = ORDER_VALUES.getOrNull((filters[0] as AnimeFilter.Select<*>).state).orEmpty()
-        val subtitle = if ((filters[1] as AnimeFilter.Select<*>).state == 1) "1" else "0"
+        val subtitle = (filters[1] as AnimeFilter.Select<*>).state == 1
+        val favorites = (filters[2] as AnimeFilter.Select<*>).state == 1
+        if (favorites) {
+            val token = loginToken()
+            return Request.Builder()
+                .url("$API/review?order=$order&sort=desc&page=$page")
+                .headers(headers.newBuilder().set("Authorization", "Bearer $token").build())
+                .build()
+        }
         return if (query.isBlank()) {
-            GET("$API/works?order=$order&sort=desc&page=$page&pageSize=20&subtitle=$subtitle", headers)
+            GET(worksUrl(page, order, subtitle), headers)
         } else {
-            GET("$API/search/${enc(query)}?page=$page&pageSize=20&subtitle=$subtitle", headers)
+            GET(searchUrl(query, page, subtitle), headers)
         }
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage = parseList(response)
+    override fun searchAnimeParse(response: Response): AnimesPage {
+        if (response.code == 401) {
+            tokenPref = ""
+            throw Exception("收藏列表需要登录：请在插件设置里填 asmr.one 账号密码或 Token")
+        }
+        return parseList(response)
+    }
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
         OrderFilter(),
         SubtitleFilter(),
+        ScopeFilter(),
     )
 
     private class OrderFilter : AnimeFilter.Select<String>("排序", ORDER_NAMES)
 
     private class SubtitleFilter : AnimeFilter.Select<String>("字幕", arrayOf("全部", "只有带字幕"))
+
+    private class ScopeFilter : AnimeFilter.Select<String>("范围", arrayOf("全部作品", "我的收藏"))
+
+    private fun worksUrl(page: Int, order: String, subtitle: Boolean): String = buildString {
+        append(API).append("/works?order=").append(order)
+        append("&sort=desc&page=").append(page).append("&pageSize=").append(PAGE_SIZE)
+        append("&subtitle=").append(if (subtitle) "1" else "0")
+        if (order == "random") append("&seed=").append(Random.nextInt(1, 100_000))
+    }
+
+    private fun searchUrl(query: String, page: Int, subtitle: Boolean): String = buildString {
+        append(API).append("/search/").append(enc(query))
+        append("?page=").append(page).append("&pageSize=").append(PAGE_SIZE)
+        append("&subtitle=").append(if (subtitle) "1" else "0")
+    }
 
     private fun parseList(response: Response): AnimesPage {
         val root = JSONObject(response.body.string())
@@ -82,7 +189,7 @@ class AsmrOne(
         }
         val pagination = root.optJSONObject("pagination")
         val total = pagination?.optInt("totalCount", 0) ?: 0
-        val pageSize = pagination?.optInt("pageSize", 20) ?: 20
+        val pageSize = pagination?.optInt("pageSize", PAGE_SIZE) ?: PAGE_SIZE
         val current = pagination?.optInt("currentPage", 1) ?: 1
         val hasNext = total > 0 && current * pageSize < total
         return AnimesPage(list, hasNext)
@@ -90,18 +197,22 @@ class AsmrOne(
 
     // ============================== 详情 ==============================
 
-    override fun animeDetailsRequest(anime: SAnime): Request = GET(anime.url, headers)
+    override fun animeDetailsRequest(anime: SAnime): Request =
+        GET("$API/work/${idOf(anime.url)}", headers)
 
-    override fun animeDetailsParse(response: Response): SAnime {
-        val id = idOf(response.request.url.toString())
-        return toAnime(fetchObject("$API/work/$id"))
-    }
+    override fun animeDetailsParse(response: Response): SAnime =
+        toAnime(JSONObject(response.body.string()))
+
+    /** 「在浏览器打开」用真正的网页地址，而不是接口 JSON。 */
+    override fun getAnimeUrl(anime: SAnime): String = anime.url
 
     private fun toAnime(obj: JSONObject): SAnime {
         val numericId = obj.optInt("id")
         val rj = obj.optString("source_id").ifBlank { "RJ$numericId" }
         val tags = obj.optJSONArray("tags")?.let { arr ->
-            (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() } }
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() }
+            }
         }.orEmpty()
         return SAnime.create().apply {
             url = "$baseUrl/work/$rj"
@@ -142,8 +253,9 @@ class AsmrOne(
             }
             if (langs.isNotEmpty()) sb.append("语言版本：").append(langs.joinToString(" / ")).append("\n")
         }
-        sb.append("\n网页：").append("$baseUrl/work/").append(rj).append("\n")
-        obj.optString("source_url").takeIf { it.isNotBlank() }?.let { sb.append(it) }
+        sb.append("\n网页：").append(baseUrl).append("/work/").append(rj).append("\n")
+        sb.append("按标签/社团搜：把标签名或社团名丢进搜索框就行。")
+        obj.optString("source_url").takeIf { it.isNotBlank() }?.let { sb.append("\n").append(it) }
         return sb.toString().trim()
     }
 
@@ -153,7 +265,8 @@ class AsmrOne(
         GET("$API/tracks/${idOf(anime.url)}", headers)
 
     override fun episodeListParse(response: Response): List<SEpisode> {
-        val arr = JSONArray(response.body.string())
+        val body = response.body.string()
+        val arr = JSONArray(body)
         val flat = ArrayList<Pair<String, String>>()
         flatten(arr, "", flat)
         if (flat.isEmpty()) throw Exception("ASMR.one：这个作品没有可播放的音轨")
@@ -216,14 +329,6 @@ class AsmrOne(
         .set("Accept", "*/*")
         .build()
 
-    private fun fetchObject(url: String): JSONObject {
-        val request = Request.Builder().url(url).headers(headers).build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw Exception("ASMR.one：接口 ${response.code}")
-            return JSONObject(response.body.string())
-        }
-    }
-
     private fun vasOf(obj: JSONObject): List<String> {
         val arr = obj.optJSONArray("vas") ?: return emptyList()
         return (0 until arr.length()).mapNotNull { i ->
@@ -262,10 +367,15 @@ class AsmrOne(
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
         .add("Accept", "application/json, text/plain, */*")
         .add("Referer", "$baseUrl/")
-        .add("Origin", baseUrl)
 
     companion object {
         private const val API = "https://api.asmr.one/api"
+        private const val PAGE_SIZE = 20
+        private const val PREF_TOKEN = "token"
+        private const val PREF_USER = "user"
+        private const val PREF_PASS = "pass"
+
+        private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
         private val ORDER_NAMES = arrayOf("销量最多", "最新发布", "评分最高", "随机")
         private val ORDER_VALUES = arrayOf("dl_count", "release", "rate_average_2dp", "random")
