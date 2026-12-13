@@ -8,6 +8,7 @@ import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import keiyoushi.annotation.Source
 import eu.kanade.tachiyomi.network.GET
 import okhttp3.FormBody
 import okhttp3.Headers
@@ -26,6 +27,7 @@ import java.util.Locale
  * 创意工坊的作品是 Steam 加密的 .pkg，且匿名账号拿不到 431960 的下载许可，
  * 所以这里不提供播放；点「在浏览器打开」会进入 Steam 作品页订阅下载。
  */
+@Source
 class WallpaperEngine : AnimeHttpSource() {
 
     override val name = "小红车工坊"
@@ -158,8 +160,7 @@ class WallpaperEngine : AnimeHttpSource() {
             url = "$baseUrl/sharedfiles/filedetails/?id=$id"
             title = data.optString("title").ifBlank { "作品 $id" }
             thumbnail_url = data.optString("preview_url")
-            author = "Steam 创意工坊"
-            artist = "作者 ${data.optString("creator")}"
+            author = "Steam 创意工坊 · 小红车"
             status = SAnime.UNKNOWN
             genre = tags.joinToString(", ")
             description = buildDescription(data, tags)
