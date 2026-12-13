@@ -305,7 +305,17 @@ class M3u8HttpServer(
             } else {
                 rawSegment
             }
-            val stripped = stripInterleavedJunk(plaintext)
+            // A segment that already starts as a clean MPEG-TS stream must be passed
+            // through untouched: the junk detector matches raw FF D8 FF / "GIF" / PNG
+            // magic bytes anywhere in the payload, and compressed video contains those
+            // by chance every couple of segments. Stripping them cuts real packets and
+            // shows up as a short burst of macro-block corruption.
+            val stripped = if (AutoDetector.isMpegTs(plaintext)) {
+                Log.d(tag, "Segment already valid MPEG-TS (${plaintext.size} bytes), skipping junk strip")
+                plaintext
+            } else {
+                stripInterleavedJunk(plaintext)
+            }
             Log.d(tag, "Segment processing completed, final size: ${stripped.size} bytes")
             stripped
         } catch (e: UpstreamStatusException) {

@@ -237,6 +237,9 @@ object AutoDetector {
         return merged
     }
 
+    /** Public probe: true when [data] already looks like an untouched MPEG-TS stream. */
+    fun isMpegTs(data: ByteArray): Boolean = isMpegTsValid(data)
+
     /**
      * Checks if it's a valid MPEG-TS stream
      */
