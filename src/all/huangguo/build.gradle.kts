@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "HuangGuo"
-    versionCode = 1
+    versionCode = 2
     contentWarning = ContentWarning.NSFW
     libVersion = "16"
 
@@ -15,4 +15,8 @@ yuzono {
         lang = "zh"
         baseUrl = "https://huangguoai.com"
     }
+}
+
+dependencies {
+    implementation(project(":lib:imgserver"))
 }

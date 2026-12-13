@@ -1,6 +1,8 @@
 package eu.kanade.tachiyomi.animeextension.all.huangguo
 
+import aniyomi.lib.imgserver.ImageServerManager
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
+import aniyomi.lib.imgserver.ImageServerManager
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
@@ -20,6 +22,9 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * huangguoai.com (黄果短剧) — Chinese short-drama site (AI 短剧 / 漫剧 / 换脸 / 魔改).
@@ -39,7 +44,26 @@ abstract class HuangGuo : AnimeHttpSource() {
 
     override val supportsLatest: Boolean = true
 
+    /**
+     * Covers are AES-128-CBC encrypted with a key the site ships to every browser, so the
+     * CDN bytes are not a decodable image. The app's image loader cannot be intercepted,
+     * hence a localhost server that decrypts on the fly and hands Coil a normal image URL.
+     */
+    private val imageServer by lazy {
+        ImageServerManager(
+            client = client,
+            userAgent = USER_AGENT,
+            referer = "$baseUrl/",
+            transform = CoverCrypto::unwrap,
+        )
+    }
+
+    init {
+        runCatching { imageServer.ensureStarted() }
+    }
+
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
+        .set("User-Agent", USER_AGENT)
         .add("Referer", "$baseUrl/")
         .add("Accept", "application/json, text/plain, */*")
 
@@ -225,7 +249,7 @@ abstract class HuangGuo : AnimeHttpSource() {
         return SAnime.create().apply {
             setUrlWithoutDomain("/video/$id/")
             title = optString("title").ifBlank { "无标题" }
-            thumbnail_url = optString("cover").takeIf { it.isNotBlank() }
+            thumbnail_url = optString("cover").takeIf { it.isNotBlank() }?.let(::coverUrl)
             description = optString("description")
             author = optJSONObject("author")?.optString("name")?.takeIf { it.isNotBlank() }
             genre = optJSONArray("tags")?.let { tags ->
@@ -236,6 +260,15 @@ abstract class HuangGuo : AnimeHttpSource() {
         }
     }
 
+    /**
+     * Strips the signed query (the plain path needs no signature, the `auth_key` expires)
+     * and routes the image through the decrypting localhost server.
+     */
+    private fun coverUrl(raw: String): String {
+        val stable = raw.substringBefore("?")
+        return imageServer.urlFor(stable) ?: stable
+    }
+
     /** `/video/18816/`, `/api/videos/18816` or a full url -> `18816`. */
     private fun idOf(url: String): String {
         val cleaned = url.substringBefore("?").substringBefore("#").trimEnd('/')
@@ -243,6 +276,41 @@ abstract class HuangGuo : AnimeHttpSource() {
     }
 
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
+
+    // ============================== Cover decryption ==============================
+
+    /** AES-128-CBC / NoPadding with the public key the site's browser bundle ships. */
+    private object CoverCrypto {
+        private const val KEY = "f5d965df75336270"
+        private const val IV = "97b60394abc2fbe1"
+        private const val BLOCK = 16
+
+        fun unwrap(data: ByteArray): ByteArray {
+            if (data.size < BLOCK) return data
+            val decrypted = runCatching { decrypt(data) }.getOrNull() ?: return data
+            return if (isImage(decrypted)) decrypted else data
+        }
+
+        private fun decrypt(data: ByteArray): ByteArray {
+            val usable = data.size / BLOCK * BLOCK
+            val cipher = Cipher.getInstance("AES/CBC/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                SecretKeySpec(KEY.toByteArray(Charsets.UTF_8), "AES"),
+                IvParameterSpec(IV.toByteArray(Charsets.UTF_8)),
+            )
+            val head = cipher.doFinal(data, 0, usable)
+            return if (usable == data.size) head else head + data.copyOfRange(usable, data.size)
+        }
+
+        private fun isImage(data: ByteArray): Boolean = when {
+            data.size > 3 && data[0] == 0xFF.toByte() && data[1] == 0xD8.toByte() -> true
+            data.size > 8 && data[0] == 0x89.toByte() && data[1] == 'P'.code.toByte() -> true
+            data.size > 12 && data.copyOfRange(0, 4).contentEquals("RIFF".toByteArray()) -> true
+            data.size > 3 && data[0] == 'G'.code.toByte() && data[1] == 'I'.code.toByte() -> true
+            else -> false
+        }
+    }
 
     // ============================== Filters ==============================
 
@@ -264,6 +332,9 @@ abstract class HuangGuo : AnimeHttpSource() {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         private const val NAME = "黄果短剧"
+        private const val USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
+                "Chrome/131.0.0.0 Mobile Safari/537.36"
         private const val ROUTE_ORIGINAL = "original"
 
         /** Index order matches [CategoryFilter]. */
