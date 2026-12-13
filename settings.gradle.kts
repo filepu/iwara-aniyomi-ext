@@ -40,6 +40,7 @@ loadIndividualExtension("all", "rouvideo2")
 loadIndividualExtension("zh", "hanime1")
 loadIndividualExtension("zh", "xiaoxintv")
 loadIndividualExtension("all", "missav")
+loadIndividualExtension("all", "huangguo")
 
 /**
  * ===================================== COMMON CONFIGURATION ======================================
