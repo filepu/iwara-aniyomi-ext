@@ -42,6 +42,7 @@ loadIndividualExtension("zh", "xiaoxintv")
 loadIndividualExtension("all", "missav")
 loadIndividualExtension("all", "huangguo")
 loadIndividualExtension("all", "mhh1")
+loadIndividualExtension("all", "we")
 
 /**
  * ===================================== COMMON CONFIGURATION ======================================
