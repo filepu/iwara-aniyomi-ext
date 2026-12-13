@@ -49,6 +49,9 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
     private val autoSignPref by preferences.delegate(PREF_AUTO_SIGN, true)
 
+    /** 站点的签到按钮如果是 JS 调用，抓不到链接时把那条地址填在这里，就能每天自动请求它。 */
+    private val signUrlPref by preferences.delegate(PREF_SIGN_URL, "")
+
     private var lastSignPref by preferences.delegate(PREF_LAST_SIGN, 0L)
 
     private fun apiHeaders(): Headers {
@@ -76,7 +79,14 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
             key = PREF_AUTO_SIGN,
             default = true,
             title = "自动签到",
-            summary = "每天第一次刷列表时自动点一下站点的签到按钮（需要先填 Cookie）",
+            summary = "每天第一次刷列表时自动签到（需要先填 Cookie）",
+        )
+        screen.addEditTextPreference(
+            key = PREF_SIGN_URL,
+            default = "",
+            title = "签到地址（可选）",
+            summary = "留空则自动找页面上的签到按钮；找不到就填浏览器里签到按钮的链接",
+            dialogMessage = "形如 https://www.mhh1.com/wp-admin/admin-ajax.php?action=xxxxxxxx",
         )
     }
 
@@ -94,6 +104,11 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
     }
 
     private fun performSign(): Boolean {
+        val manual = signUrlPref.trim()
+        if (manual.startsWith("http")) {
+            return looksSigned(requestWithCookie(manual))
+        }
+
         for (page in listOf("$baseUrl/", "$baseUrl/account")) {
             val html = client.newCall(GET(page, apiHeaders())).execute().use { it.body.string() }
             val hasButton = html.contains("签到") || html.contains("簽到")
@@ -113,15 +128,17 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
             if (raw.isBlank()) continue
             val url = if (raw.startsWith("http")) raw else "$baseUrl/${raw.trimStart('/')}"
 
-            val result = client.newCall(GET(url, apiHeaders())).execute().use { it.body.string() }
-            if (result.contains("\"success\":true") || result.contains("\"status\":1") ||
-                result.contains("已签到") || result.contains("簽到成功") || result.contains("签到成功")
-            ) {
-                return true
-            }
+            if (looksSigned(requestWithCookie(url))) return true
         }
         return false
     }
+
+    private fun requestWithCookie(url: String): String =
+        client.newCall(GET(url, apiHeaders())).execute().use { it.body.string() }
+
+    private fun looksSigned(body: String): Boolean = body.contains("\"success\":true") ||
+        body.contains("\"status\":1") || body.contains("已签到") || body.contains("簽到成功") ||
+        body.contains("签到成功") || body.contains("\"code\":0")
 
     /** 站点的 WP REST API 挡非浏览器 UA（Cloudflare 会直接 403）。 */
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
@@ -398,6 +415,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         private const val PREF_COOKIE = "cookie"
         private const val PREF_AUTO_SIGN = "auto_sign"
         private const val PREF_LAST_SIGN = "last_sign_day"
+        private const val PREF_SIGN_URL = "sign_url"
         private const val DAY_MS = 86_400_000L
         private const val SIGN_MESSAGE =
             "萌幻之乡：站点返回了浏览器验证页（/sign）。请在插件设置里填入浏览器 Cookie，或稍后再试。"
