@@ -2,10 +2,10 @@
   {
     "name": "Aniyomi: HuangGuo",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.huangguo",
-    "apk": "aniyomi-all.huangguo-v16.1.apk",
+    "apk": "aniyomi-all.huangguo-v16.3.apk",
     "lang": "all",
-    "code": 1,
-    "version": "16.1",
+    "code": 3,
+    "version": "16.3",
     "nsfw": 1,
     "sources": [
       {
