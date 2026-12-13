@@ -10,6 +10,7 @@ import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
+import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
@@ -265,22 +266,35 @@ class AsmrOne(
         GET("$API/tracks/${idOf(anime.url)}", headers)
 
     override fun episodeListParse(response: Response): List<SEpisode> {
-        val body = response.body.string()
-        val arr = JSONArray(body)
-        val flat = ArrayList<Pair<String, String>>()
+        val arr = JSONArray(response.body.string())
+        val flat = ArrayList<AudioTrack>()
         flatten(arr, "", flat)
         if (flat.isEmpty()) throw Exception("ASMR.one：这个作品没有可播放的音轨")
-        return flat.mapIndexed { index, pair ->
+        return flat.mapIndexed { index, t ->
             SEpisode.create().apply {
-                name = pair.first
-                url = pair.second
+                name = if (t.subtitle.isNullOrBlank()) t.name else "${t.name} · 字幕"
+                url = if (t.subtitle.isNullOrBlank()) t.audio else "${t.audio}|${t.subtitle}"
                 episode_number = (index + 1).toFloat()
             }
         }.sortedByDescending { it.episode_number }
     }
 
-    /** 音轨是树：folder(mp3) → audio(Tr1.mp3)。只收 audio，带上文件夹名前缀。 */
-    private fun flatten(arr: JSONArray, prefix: String, out: MutableList<Pair<String, String>>) {
+    private class AudioTrack(val name: String, val audio: String, val subtitle: String?)
+
+    /**
+     * 音轨是一棵目录树：folder(MP3/WAV) → audio(Tr1.mp3)，紧跟着同名 text(Tr1.mp3.vtt) 字幕。
+     * 先把同层的 text 收进 map，再配给对应的 audio。
+     */
+    private fun flatten(arr: JSONArray, prefix: String, out: MutableList<AudioTrack>) {
+        val subtitles = HashMap<String, String>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            if (item.optString("type") != "text") continue
+            val name = item.optString("title")
+            if (!name.endsWith(".vtt", ignoreCase = true)) continue
+            val url = item.optString("mediaDownloadUrl").ifBlank { item.optString("mediaStreamUrl") }
+            if (url.isNotBlank()) subtitles[name] = url
+        }
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
             when (item.optString("type")) {
@@ -292,7 +306,8 @@ class AsmrOne(
                     val url = item.optString("mediaStreamUrl")
                     if (url.isBlank()) continue
                     val title = item.optString("title")
-                    out.add((if (prefix.isBlank()) title else "$prefix / $title") to url)
+                    val sub = subtitles["$title.vtt"] ?: subtitles[title.substringBeforeLast('.') + ".vtt"]
+                    out.add(AudioTrack(if (prefix.isBlank()) title else "$prefix / $title", url, sub))
                 }
                 else -> Unit
             }
@@ -317,9 +332,23 @@ class AsmrOne(
         throw UnsupportedOperationException("ASMR.one：音轨直链不需要二次解析")
 
     override suspend fun getVideoList(hoster: Hoster): List<Video> {
-        val url = hoster.hosterUrl
-        if (url.isBlank()) throw Exception("ASMR.one：这条音轨没有地址")
-        return listOf(Video(videoUrl = url, videoTitle = titleOf(url), headers = mediaHeaders()))
+        val raw = hoster.hosterUrl
+        if (raw.isBlank()) throw Exception("ASMR.one：这条音轨没有地址")
+        val audio = raw.substringBefore('|')
+        val subtitle = raw.substringAfter('|', "")
+        val tracks = if (subtitle.isBlank()) {
+            emptyList()
+        } else {
+            listOf(Track(url = subtitle, lang = "zh"))
+        }
+        return listOf(
+            Video(
+                videoUrl = audio,
+                videoTitle = titleOf(audio),
+                headers = mediaHeaders(),
+                subtitleTracks = tracks,
+            ),
+        )
     }
 
     // ============================== 工具 ==============================
