@@ -12,8 +12,10 @@ import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.annotation.Source
 import keiyoushi.utils.addEditTextPreference
+import keiyoushi.utils.addSwitchPreference
 import keiyoushi.utils.delegate
 import keiyoushi.utils.getPreferencesLazy
 import okhttp3.Headers
@@ -45,6 +47,10 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
     /** 站点对非浏览器客户端会跳到 /sign，填了浏览器 Cookie 才能稳定过；留空也能用，但可能被拦。 */
     private val cookiePref by preferences.delegate(PREF_COOKIE, "")
 
+    private val autoSignPref by preferences.delegate(PREF_AUTO_SIGN, true)
+
+    private var lastSignPref by preferences.delegate(PREF_LAST_SIGN, 0L)
+
     private fun apiHeaders(): Headers {
         val builder = headers.newBuilder()
         cookiePref.takeIf { it.isNotBlank() }?.let { builder.set("Cookie", it) }
@@ -66,6 +72,26 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
             summary = "被站点浏览器验证页拦住时，粘一段登录后的 Cookie 进来",
             dialogMessage = "浏览器打开 www.mhh1.com 登录后，复制整段 Cookie（含 wordpress_logged_in_…）",
         )
+        screen.addSwitchPreference(
+            key = PREF_AUTO_SIGN,
+            default = true,
+            title = "自动签到",
+            summary = "每天第一次打开插件时访问一次站点（需要先填 Cookie）",
+        )
+    }
+
+    /**
+     * 站点按「每天访问一次」发签到积分，这里在当天第一次解析列表时顺手访问一次站点。
+     * 只做一次，失败也不影响浏览。
+     */
+    private fun maybeDailySign() {
+        if (!autoSignPref || cookiePref.isBlank()) return
+        val today = System.currentTimeMillis() / 86_400_000L
+        if (lastSignPref == today) return
+        lastSignPref = today
+        runCatching {
+            client.newCall(GET("$baseUrl/account", apiHeaders())).execute().close()
+        }
     }
 
     /** 站点的 WP REST API 挡非浏览器 UA（Cloudflare 会直接 403）。 */
@@ -116,6 +142,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
     override fun searchAnimeParse(response: Response): AnimesPage = parseList(response)
 
     private fun parseList(response: Response): AnimesPage {
+        runCatching { maybeDailySign() }
         val body = bodyOf(response)
         val array = runCatching { JSONArray(body) }.getOrElse { JSONArray() }
         val animes = (0 until array.length()).mapNotNull { index ->
@@ -128,18 +155,41 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
     // ============================== Details ==============================
 
-    override fun animeDetailsRequest(anime: SAnime): Request = GET(postUrl(anime.url), apiHeaders())
+    /**
+     * Aniyomi 的「在浏览器打开」用的是 `getAnimeUrl()`，而它返回的就是**这次详情请求的地址**。
+     * 所以这里必须请求帖子网页（而不是 wp-json 接口），否则 WebView 里会是一堆 JSON。
+     * 网页本身只用来兜底，数据仍然走接口。
+     */
+    override fun animeDetailsRequest(anime: SAnime): Request =
+        GET("$baseUrl/${idOf(anime.url)}.html", apiHeaders())
 
     override fun animeDetailsParse(response: Response): SAnime {
-        val body = bodyOf(response)
-        val data = runCatching { JSONObject(body) }.getOrNull()
-            ?: throw Exception("萌幻之乡：详情接口返回为空")
+        val id = idOf(response.request.url.toString())
+        val data = runCatching { fetchPost(id) }.getOrNull()
 
-        val anime = data.toSAnime() ?: throw Exception("萌幻之乡：详情接口缺少编号")
-        val html = data.optJSONObject("content")?.optString("rendered").orEmpty()
-        anime.description = buildDescription(html, data.optString("link"))
-        if (anime.thumbnail_url.isNullOrBlank()) anime.thumbnail_url = firstMedia(html)
-        return anime
+        if (data != null) {
+            val anime = data.toSAnime() ?: throw Exception("萌幻之乡：详情接口缺少编号")
+            val html = data.optJSONObject("content")?.optString("rendered").orEmpty()
+            anime.description = buildDescription(html, data.optString("link"))
+            if (anime.thumbnail_url.isNullOrBlank()) anime.thumbnail_url = firstMedia(html)
+            return anime
+        }
+
+        // 接口不通（被 sign 拦 / 需要登录）时，退回解析刚拿到的帖子网页
+        val document = runCatching { response.asJsoup() }.getOrNull()
+            ?: throw Exception("萌幻之乡：详情页打不开")
+        val title = document.selectFirst("meta[property=og:title]")?.attr("content")
+            ?.substringBefore(" – ")
+            ?.ifBlank { null }
+            ?: document.selectFirst("h1")?.text()
+            ?: throw Exception("萌幻之乡：详情页解析失败")
+        return SAnime.create().apply {
+            setUrlWithoutDomain("/$id.html")
+            this.title = title
+            thumbnail_url = document.selectFirst("meta[property=og:image]")?.attr("content")
+            description = buildDescription(document.selectFirst(ARTICLE_SELECTOR)?.html().orEmpty(), "$baseUrl/$id.html")
+            status = SAnime.COMPLETED
+        }
     }
 
     override fun episodeListRequest(anime: SAnime): Request = GET(postUrl(anime.url), apiHeaders())
@@ -187,6 +237,14 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
     }
 
     // ============================== Helpers ==============================
+
+    private fun fetchPost(id: String): JSONObject {
+        val body = client.newCall(GET(postApiUrl(id), apiHeaders())).execute().use { bodyOf(it) }
+        return JSONObject(body).optJSONObject("data") ?: JSONObject(body)
+    }
+
+    private fun postApiUrl(id: String): String =
+        "$baseUrl/wp-json/wp/v2/posts/$id?_embed=wp:featuredmedia&_fields=$DETAIL_FIELDS"
 
     private fun postUrl(url: String): String =
         "$baseUrl/wp-json/wp/v2/posts/${idOf(url)}?_embed=wp:featuredmedia&_fields=$DETAIL_FIELDS"
@@ -307,7 +365,10 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
     companion object {
         private const val NAME = "萌幻之乡"
+        private const val ARTICLE_SELECTOR = "article, .inn-singular__post__content"
         private const val PREF_COOKIE = "cookie"
+        private const val PREF_AUTO_SIGN = "auto_sign"
+        private const val PREF_LAST_SIGN = "last_sign_day"
         private const val SIGN_MESSAGE =
             "萌幻之乡：站点返回了浏览器验证页（/sign）。请在插件设置里填入浏览器 Cookie，或稍后再试。"
 
@@ -329,19 +390,19 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
         /** Index order matches [BOARD_IDS]; 0 = 全部板块。 */
         private val BOARD_NAMES = arrayOf(
-            "全部", "新番动画", "连载新番", "完结新番", "OVA/剧场版", "2.5D/3D动画", "3D同人动画",
-            "里番合集", "MMD", "图集（R18）", "画集", "萌图壁纸", "pixiv", "P站周榜",
-            "漫画单行本", "漫画同人本", "汉化漫画", "正常向漫画", "游戏", "3D游戏",
-            "汉化GAL", "未汉化GAL", "RPG/养成/SLG", "轻小说", "音乐", "同人声音", "动画音乐",
-            "Cosplay", "AI分区",
+            "全部", "和谐物", "游戏", "新番动画", "连载新番", "完结新番", "OVA/剧场版",
+            "2.5D/3D动画", "3D同人动画", "里番合集", "MMD", "图集（R18）", "画集", "萌图壁纸",
+            "pixiv", "P站周榜", "漫画单行本", "漫画同人本", "汉化漫画", "正常向漫画",
+            "3D游戏", "汉化GAL", "未汉化GAL", "RPG/养成/SLG", "轻小说", "音乐", "同人声音",
+            "动画音乐", "Cosplay", "AI分区",
         )
 
         private val BOARD_IDS = intArrayOf(
-            0, 3, 31, 32, 33, 498, 1639,
-            61, 777, 8467, 564, 26, 766, 433,
-            63, 64, 563, 4, 5, 82,
-            551, 552, 73, 170, 6, 14, 23,
-            24, 234,
+            0, 58, 5, 3, 31, 32, 33,
+            498, 1639, 61, 777, 8467, 564, 26,
+            766, 433, 63, 64, 563, 4,
+            82, 551, 552, 73, 170, 6, 14,
+            23, 24, 234,
         )
 
         /** Category id -> display name, shared by the board filter and [categoriesOf]. */
