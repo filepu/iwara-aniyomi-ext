@@ -52,7 +52,7 @@ class AsmrOne(
     override val supportsLatest = true
 
     private val preferences by getPreferencesLazy()
-    private val tokenPref by preferences.delegate(PREF_TOKEN, "")
+    private var tokenPref by preferences.delegate(PREF_TOKEN, "")
     private val userPref by preferences.delegate(PREF_USER, "")
     private val passPref by preferences.delegate(PREF_PASS, "")
 
