@@ -10,6 +10,7 @@ import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.online.HttpSource
 import keiyoushi.annotation.Source
 import keiyoushi.utils.firstInstanceOrNull
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -34,19 +35,23 @@ abstract class Civitai : HttpSource() {
 
     // civitai.red 的 TLS 有时会被中途掐断（connection closed），重试几次
     override val client: OkHttpClient = network.client.newBuilder()
-        .addInterceptor { chain ->
+        .addInterceptor(RetryInterceptor())
+        .build()
+
+    private class RetryInterceptor : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
             var attempt = 0
             while (true) {
                 attempt++
                 try {
-                    return@addInterceptor chain.proceed(chain.request())
+                    return chain.proceed(chain.request())
                 } catch (e: IOException) {
                     if (attempt >= 3) throw e
                     Thread.sleep(300L * attempt)
                 }
             }
         }
-        .build()
+    }
 
     // cursor 链：key -> 每页的 nextCursor（chain[i] 是第 i+1 页之后要用的 cursor）
     private val cursorChains = HashMap<String, MutableList<String>>()
