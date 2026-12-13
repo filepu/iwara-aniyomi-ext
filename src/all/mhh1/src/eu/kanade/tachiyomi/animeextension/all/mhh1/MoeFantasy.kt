@@ -199,7 +199,8 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         val title = plain(optJSONObject("title")?.optString("rendered")).ifBlank { "无标题" }
 
         return SAnime.create().apply {
-            setUrlWithoutDomain("/$id")
+            // 用帖子的正式固定链接（`/937643.html`），「在浏览器打开」才会落到网页而不是接口
+            setUrlWithoutDomain("/$id.html")
             this.title = title
             thumbnail_url = coverOf(this@toSAnime) ?: firstImage(html)
             description = plain(optJSONObject("excerpt")?.optString("rendered"))
@@ -295,7 +296,10 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         return BOARD_IDS.getOrNull(index) ?: 0
     }
 
-    private fun idOf(url: String): String = url.trim('/').substringAfterLast('/')
+    private fun idOf(url: String): String {
+        val last = url.substringBefore("?").trimEnd('/').substringAfterLast('/')
+        return ID_REGEX.find(last)?.value ?: last
+    }
 
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
@@ -318,6 +322,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         private const val FIELDS = "id,link,title,date,excerpt,content,featured_media,categories,_links,_embedded"
         private const val DETAIL_FIELDS = "id,link,title,date,content,excerpt,featured_media,categories,_links,_embedded"
 
+        private val ID_REGEX = Regex("""\d{1,19}""")
         private val IMG_REGEX = Regex("""<img[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         private val MEDIA_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".webm")
         private val PLAYABLE_EXTENSIONS = listOf(".gif", ".mp4", ".webm", ".m3u8")
