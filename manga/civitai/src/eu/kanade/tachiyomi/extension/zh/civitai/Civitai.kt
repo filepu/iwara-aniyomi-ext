@@ -10,9 +10,11 @@ import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.online.HttpSource
 import keiyoushi.annotation.Source
 import keiyoushi.utils.firstInstanceOrNull
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URLEncoder
 
 /**
@@ -29,6 +31,22 @@ import java.net.URLEncoder
 abstract class Civitai : HttpSource() {
 
     override val supportsLatest: Boolean get() = true
+
+    // civitai.red 的 TLS 有时会被中途掐断（connection closed），重试几次
+    override val client: OkHttpClient = network.client.newBuilder()
+        .addInterceptor { chain ->
+            var attempt = 0
+            while (true) {
+                attempt++
+                try {
+                    return@addInterceptor chain.proceed(chain.request())
+                } catch (e: IOException) {
+                    if (attempt >= 3) throw e
+                    Thread.sleep(300L * attempt)
+                }
+            }
+        }
+        .build()
 
     // cursor 链：key -> 每页的 nextCursor（chain[i] 是第 i+1 页之后要用的 cursor）
     private val cursorChains = HashMap<String, MutableList<String>>()
@@ -291,23 +309,15 @@ abstract class Civitai : HttpSource() {
     private fun imageChapters(item: JSONObject): List<SChapter> {
         val id = item.optInt("id")
         val postId = item.optLong("postId", 0L)
-        if (postId <= 0L) {
-            return listOf(
-                SChapter.create().apply {
-                    url = "$baseUrl/api/v1/images?imageId=$id&nsfw=X"
-                    name = "单图"
-                    chapter_number = 1f
-                },
-            )
+        val chapterUrl = if (postId > 0L) {
+            "$baseUrl/api/v1/images?postId=$postId&limit=100&nsfw=X"
+        } else {
+            "$baseUrl/api/v1/images?imageId=$id&nsfw=X"
         }
-        val count = runCatching {
-            val json = fetch("$baseUrl/api/v1/images?postId=$postId&limit=100&nsfw=X")
-            JSONObject(json).optJSONArray("items")?.length() ?: 1
-        }.getOrDefault(1)
         return listOf(
             SChapter.create().apply {
-                url = "$baseUrl/api/v1/images?postId=$postId&limit=100&nsfw=X"
-                name = "图集 · $count 张"
+                url = chapterUrl
+                name = if (postId > 0L) "图集" else "单图"
                 chapter_number = 1f
             },
         )
@@ -356,14 +366,6 @@ abstract class Civitai : HttpSource() {
     }
 
     // ============================== 工具 ==============================
-
-    private fun fetch(url: String): String {
-        val request = Request.Builder().url(url).headers(headers).build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw Exception("Civitai：接口 ${response.code}")
-            return response.body.string()
-        }
-    }
 
     private fun itemsOf(root: JSONObject): org.json.JSONArray {
         if (root.has("error")) throw Exception("Civitai：接口报错（${root.optString("error").take(80)}）")
