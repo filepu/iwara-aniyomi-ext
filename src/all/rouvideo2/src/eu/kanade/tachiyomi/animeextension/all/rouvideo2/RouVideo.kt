@@ -236,7 +236,10 @@ abstract class RouVideo : AnimeHttpSource() {
                 }
             }
             .distinctBy { it.url }
-            .sortedBy { it.episode_number }
+            // Aniyomi keeps the source position in `sourceOrder` and its default episode
+            // sort walks that position downwards, so hand the list over newest-first and
+            // the app ends up rendering 第 1 集 at the top.
+            .sortedByDescending { it.episode_number }
 
         if (episodes.isEmpty()) throw Exception("肉視頻：剧集页里找不到选集")
         return episodes
