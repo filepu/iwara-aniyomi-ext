@@ -35,6 +35,11 @@ jobs:
           sed -i '/^loadAllIndividualExtensions()/s/^/\/\/ /' es/settings.gradle.kts
           sed -i 's|// loadIndividualExtension("all", "mangadex")|loadIndividualExtension("zh", "civitai")|' es/settings.gradle.kts
           sed -i 's/EXTENSION_LIB_VERSION = "1.6"/EXTENSION_LIB_VERSION = "1.5"/' es/gradle/build-logic/src/main/kotlin/io/github/keiyoushi/gradle/internal/Constant.kt
+          # Aniyomi 的 lib 只有 1.5：去掉 1.6 才有的 memo 赋值，否则触发 NoSuchMethodError
+          CONV=es/core/src/main/kotlin/keiyoushi/source/model/LibConversions.kt
+          sed -i '/it\.memo = memo/d' "$CONV"
+          sed -i '/^[[:space:]]*memo = memo,$/d' "$CONV"
+          grep -c "memo" "$CONV" || true
           grep -n "loadIndividualExtension\|loadAllIndividualExtensions()" es/settings.gradle.kts | head
           grep -n "EXTENSION_LIB_VERSION" es/gradle/build-logic/src/main/kotlin/io/github/keiyoushi/gradle/internal/Constant.kt
 
