@@ -36,10 +36,10 @@
   {
     "name": "Aniyomi: MoeFantasy",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.mhh1",
-    "apk": "aniyomi-all.mhh1-v16.7.apk",
+    "apk": "aniyomi-all.mhh1-v16.8.apk",
     "lang": "all",
-    "code": 7,
-    "version": "16.7",
+    "code": 8,
+    "version": "16.8",
     "nsfw": 1,
     "sources": [
       {
