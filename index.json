@@ -34,6 +34,23 @@
     ]
   },
   {
+    "name": "Aniyomi: MoeFantasy",
+    "pkg": "eu.kanade.tachiyomi.animeextension.all.mhh1",
+    "apk": "aniyomi-all.mhh1-v16.1.apk",
+    "lang": "all",
+    "code": 1,
+    "version": "16.1",
+    "nsfw": 1,
+    "sources": [
+      {
+        "name": "萌幻之乡",
+        "lang": "zh",
+        "id": "6317932483063453885",
+        "baseUrl": "https://www.mhh1.com"
+      }
+    ]
+  },
+  {
     "name": "Aniyomi: Pornhub",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.pornhub",
     "apk": "aniyomi-all.pornhub-v16.3.apk",
