@@ -18,9 +18,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.net.URLEncoder
-import java.text.SimpleDateFormat
-import java.util.Locale
-import java.util.TimeZone
 
 /**
  * mhh1.com (萌幻之乡) — a WordPress resource board (新番 / 游戏 / 漫画 / 图集 / 音乐 …).
@@ -172,7 +169,6 @@ abstract class MoeFantasy : AnimeHttpSource() {
             description = plain(optJSONObject("excerpt")?.optString("rendered"))
             genre = categoriesOf(this@toSAnime).joinToString(", ").ifBlank { null }
             status = SAnime.COMPLETED
-            date_upload = dateOf(optString("date"))
         }
     }
 
@@ -256,12 +252,6 @@ abstract class MoeFantasy : AnimeHttpSource() {
             .replace(Regex("""(?:[.。]\s*){3,}"""), " ")
             .replace(Regex("""\s+"""), " ")
             .trim()
-    }
-
-    private fun dateOf(date: String): Long {
-        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT)
-        format.timeZone = TimeZone.getTimeZone("Asia/Shanghai")
-        return runCatching { format.parse(date)?.time ?: 0L }.getOrDefault(0L)
     }
 
     private fun boardOf(filters: AnimeFilterList): Int {
