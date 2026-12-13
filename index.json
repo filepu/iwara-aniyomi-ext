@@ -85,6 +85,23 @@
     ]
   },
   {
+    "name": "Aniyomi: WallpaperEngine",
+    "pkg": "eu.kanade.tachiyomi.animeextension.all.we",
+    "apk": "aniyomi-all.we-v16.1.apk",
+    "lang": "all",
+    "code": 1,
+    "version": "16.1",
+    "nsfw": 1,
+    "sources": [
+      {
+        "name": "小红车工坊",
+        "lang": "zh",
+        "id": "4560022767095330267",
+        "baseUrl": "https://steamcommunity.com"
+      }
+    ]
+  },
+  {
     "name": "Aniyomi: Hanime1.me",
     "pkg": "eu.kanade.tachiyomi.animeextension.zh.hanime1",
     "apk": "aniyomi-zh.hanime1-v14.9.apk",
