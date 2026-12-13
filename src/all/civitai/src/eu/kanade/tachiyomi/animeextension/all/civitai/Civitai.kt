@@ -151,7 +151,7 @@ class Civitai(
         val prompt = promptOf(item)
         val created = item.optString("createdAt").take(10)
         return SAnime.create().apply {
-            url = "${site()}/api/v1/images?imageId=$mediaId"
+            url = "${site()}/api/v1/images?imageId=$mediaId&nsfw=X"
             title = when {
                 prompt.isNotBlank() -> prompt.take(60)
                 else -> "$user · $created"
@@ -206,7 +206,7 @@ class Civitai(
         val pool = ArrayList<JSONObject>()
         pool.add(self)
         if (postId > 0L) {
-            val postRoot = runCatching { JSONObject(fetch("${site()}/api/v1/images?postId=$postId&limit=100")) }.getOrNull()
+            val postRoot = runCatching { JSONObject(fetch("${site()}/api/v1/images?postId=$postId&limit=100&nsfw=X")) }.getOrNull()
             val items = postRoot?.optJSONArray("items")
             if (items != null) {
                 for (i in 0 until items.length()) {
