@@ -3,12 +3,14 @@ package eu.kanade.tachiyomi.animeextension.all.huangguo
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.POST
+import eu.kanade.tachiyomi.network.awaitSuccess
 import keiyoushi.annotation.Source
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
@@ -162,29 +164,45 @@ abstract class HuangGuo : AnimeHttpSource() {
 
     // ============================== Playback ==============================
 
-    override fun videoListRequest(episode: SEpisode): Request {
-        val parts = episode.url.split("/")
+    override fun seasonListRequest(anime: SAnime): Request =
+        throw UnsupportedOperationException("黄果短剧：没有分季")
+
+    override fun seasonListParse(response: Response): List<SAnime> = emptyList()
+
+    override suspend fun getHosterList(episode: SEpisode): List<Hoster> = listOf(
+        Hoster(hosterName = NAME, hosterUrl = episode.url),
+    )
+
+    // Unused: getHosterList / getVideoList 直接接管了播放流程。
+    override fun hosterListParse(response: Response): List<Hoster> =
+        throw UnsupportedOperationException("黄果短剧：直接请求播放接口")
+
+    override fun videoListParse(response: Response, hoster: Hoster): List<Video> =
+        throw UnsupportedOperationException("黄果短剧：直接请求播放接口")
+
+    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+        val parts = hoster.hosterUrl.split("/")
         val id = parts.getOrNull(0).orEmpty()
         val ep = parts.getOrNull(1).orEmpty()
-        if (id.isBlank() || ep.isBlank()) throw Exception("黄果短剧：分集地址无效（${episode.url}）")
-        return POST(
+        if (id.isBlank() || ep.isBlank()) throw Exception("黄果短剧：分集地址无效（${hoster.hosterUrl}）")
+
+        val request = POST(
             "$baseUrl/api/videos/$id/episodes/$ep/playback",
             headers,
             "{}".toRequestBody(JSON_MEDIA_TYPE),
         )
-    }
+        val body = client.newCall(request).awaitSuccess().body.string()
 
-    override fun videoListParse(response: Response): List<Video> {
-        val body = response.body.string()
-        val data = JSONObject(body).optJSONObject("data")
-            ?: throw Exception("黄果短剧：播放接口没有返回数据")
+        val root = JSONObject(body)
+        if (root.optInt("status", 0) != 1) {
+            throw Exception("黄果短剧：播放接口失败（${root.optString("msg")}）")
+        }
+        val data = root.optJSONObject("data") ?: throw Exception("黄果短剧：播放接口没有返回数据")
         val streams = data.optJSONObject("streams") ?: JSONObject()
 
         val main = streams.optString("main")
         val hevc = streams.optString("hevc")
-        if (main.isBlank() && hevc.isBlank()) {
-            throw Exception("黄果短剧：解析不到播放地址（${JSONObject(body).optString("msg")}）")
-        }
+        if (main.isBlank() && hevc.isBlank()) throw Exception("黄果短剧：解析不到播放地址")
 
         return buildList {
             if (main.isNotBlank()) add(Video(videoUrl = main, videoTitle = "HLS", headers = videoHeaders))
@@ -245,6 +263,7 @@ abstract class HuangGuo : AnimeHttpSource() {
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+        private const val NAME = "黄果短剧"
         private const val ROUTE_ORIGINAL = "original"
 
         /** Index order matches [CategoryFilter]. */
