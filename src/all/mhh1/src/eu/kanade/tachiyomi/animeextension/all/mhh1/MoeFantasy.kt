@@ -94,7 +94,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
     }
 
     private fun performSign(): Boolean {
-        for (page in SIGN_PAGES) {
+        for (page in listOf("$baseUrl/", "$baseUrl/account")) {
             val html = client.newCall(GET(page, apiHeaders())).execute().use { it.body.string() }
             val hasButton = html.contains("签到") || html.contains("簽到")
             if (!hasButton) continue
@@ -399,7 +399,6 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         private const val PREF_AUTO_SIGN = "auto_sign"
         private const val PREF_LAST_SIGN = "last_sign_day"
         private const val DAY_MS = 86_400_000L
-        private val SIGN_PAGES by lazy { listOf("$baseUrl/", "$baseUrl/account") }
         private const val SIGN_MESSAGE =
             "萌幻之乡：站点返回了浏览器验证页（/sign）。请在插件设置里填入浏览器 Cookie，或稍后再试。"
 
