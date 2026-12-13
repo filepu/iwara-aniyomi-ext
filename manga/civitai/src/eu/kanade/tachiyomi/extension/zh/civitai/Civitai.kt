@@ -1,0 +1,393 @@
+package eu.kanade.tachiyomi.extension.zh.civitai
+
+import eu.kanade.tachiyomi.source.model.Filter
+import eu.kanade.tachiyomi.source.model.FilterList
+import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
+import keiyoushi.network.get
+import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.firstInstanceOrNull
+import kotlinx.serialization.json.JsonElement
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+
+/**
+ * Civitai 图集（默认 civitai.red 镜像）。
+ *
+ * 接口实测（2026-12）：
+ *  - `/api/v1/images` 的 `page` 参数是假的，热门/最新每页都返回同一批，翻页只能用 `cursor`。
+ *  - `/api/v1/images` 不支持关键词搜索，搜索改走 `/api/v1/models?query=`（模型）或 `?username=`（作者）。
+ *  - 单条/同帖查询必须带 `nsfw=X`，否则 NSFW 作品返回空。
+ *
+ * 一条作品 = 一个帖子的图集；剧集 = 1 章；页面 = 帖子里的全部图片。
+ */
+@Source
+abstract class Civitai : KeiSource() {
+
+    override val supportsLatest = true
+
+    // cursor 链：key -> 每页的 nextCursor（chain[i] 是第 i+1 页之后要用的 cursor）
+    private val cursorChains = HashMap<String, MutableList<String>>()
+    private var pendingKey: String? = null
+    private var pendingPage: Int = 1
+
+    // ============================== 列表 ==============================
+
+    override suspend fun getPopularMangaList(page: Int): MangasPage =
+        parseImages(fetchJson(feedUrl(page, "Most Reactions", "Week", null)))
+
+    override suspend fun getLatestMangaList(page: Int): MangasPage =
+        parseImages(fetchJson(feedUrl(page, "Newest", "AllTime", null)))
+
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        val q = query.trim()
+        val mode = filters.firstInstanceOrNull<SearchModeFilter>()?.toUri() ?: "model"
+        return if (mode == "user") {
+            parseImages(fetchJson(userFeedUrl(page, q)))
+        } else {
+            parseModels(fetchJson(modelFeedUrl(page, q)))
+        }
+    }
+
+    override fun getFilterList(data: JsonElement?): FilterList = FilterList(
+        SearchModeFilter(),
+    )
+
+    private class SearchModeFilter : Filter.Select<String>(
+        "搜索范围",
+        arrayOf("模型", "作者的作品"),
+    ) {
+        fun toUri(): String = if (state == 1) "user" else "model"
+    }
+
+    // ============================== URL ==============================
+
+    @Synchronized
+    private fun feedUrl(page: Int, sort: String, period: String, query: String?): String {
+        val key = "video|$sort|$period|${query.orEmpty()}"
+        val cursor = takeCursor(key, page)
+        return buildString {
+            append(baseUrl).append("/api/v1/images?limit=").append(PAGE_SIZE)
+            append("&type=image")
+            append("&sort=").append(enc(sort))
+            append("&period=").append(period)
+            append("&nsfw=X")
+            if (!query.isNullOrBlank()) append("&query=").append(enc(query))
+            if (!cursor.isNullOrBlank()) append("&cursor=").append(enc(cursor))
+        }
+    }
+
+    @Synchronized
+    private fun userFeedUrl(page: Int, username: String): String {
+        val key = "user|${username.lowercase()}"
+        val cursor = takeCursor(key, page)
+        return buildString {
+            append(baseUrl).append("/api/v1/images?limit=").append(PAGE_SIZE)
+            append("&type=image")
+            append("&username=").append(enc(username))
+            append("&nsfw=X")
+            if (!cursor.isNullOrBlank()) append("&cursor=").append(enc(cursor))
+        }
+    }
+
+    @Synchronized
+    private fun modelFeedUrl(page: Int, query: String): String {
+        val key = "model|${query.lowercase()}"
+        val cursor = takeCursor(key, page)
+        return buildString {
+            append(baseUrl).append("/api/v1/models?limit=").append(PAGE_SIZE)
+            if (query.isNotBlank()) append("&query=").append(enc(query))
+            if (!cursor.isNullOrBlank()) append("&cursor=").append(enc(cursor))
+        }
+    }
+
+    private fun takeCursor(key: String, page: Int): String? {
+        pendingKey = key
+        pendingPage = page
+        val chain = cursorChains.getOrPut(key) { ArrayList() }
+        if (page <= 1) chain.clear()
+        return if (page <= 1) null else chain.getOrNull(page - 2) ?: chain.lastOrNull()
+    }
+
+    @Synchronized
+    private fun recordCursor(next: String) {
+        val key = pendingKey ?: return
+        if (next.isBlank()) return
+        val slot = pendingPage - 1
+        if (slot < 0) return
+        val chain = cursorChains.getOrPut(key) { ArrayList() }
+        while (chain.size < slot) chain.add("")
+        if (chain.size == slot) chain.add(next) else chain[slot] = next
+    }
+
+    // ============================== 解析：图片流 ==============================
+
+    private fun parseImages(root: JSONObject): MangasPage {
+        checkError(root)
+        val items = root.optJSONArray("items") ?: throw Exception("Civitai：接口返回异常")
+        val list = ArrayList<SManga>()
+        val seenPosts = HashSet<Long>()
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            val postId = item.optLong("postId", 0L)
+            if (postId > 0L && !seenPosts.add(postId)) continue
+            list.add(toManga(item))
+        }
+        recordCursor(root.optJSONObject("metadata")?.optString("nextCursor").orEmpty())
+        return MangasPage(list, items.length() >= PAGE_SIZE)
+    }
+
+    private fun toManga(item: JSONObject): SManga {
+        val id = item.optInt("id")
+        val user = item.optString("username").ifBlank { "civitai" }
+        val prompt = promptOf(item)
+        val created = item.optString("createdAt").take(10)
+        return SManga(
+            url = "/api/v1/images?imageId=$id&nsfw=X",
+            title = if (prompt.isNotBlank()) prompt.take(60) else "$user · $created",
+            thumbnailUrl = thumbnailOf(item),
+            author = user,
+            artist = item.optString("baseModel").takeIf { it.isNotBlank() },
+            description = describe(item, id, user, prompt, created),
+            genres = listOfNotNull(
+                item.optString("type").takeIf { it.isNotBlank() },
+                item.optString("baseModel").takeIf { it.isNotBlank() },
+                item.optString("nsfwLevel").takeIf { it.isNotBlank() },
+            ),
+            initialized = false,
+        )
+    }
+
+    private fun describe(item: JSONObject, mediaId: Int, user: String, prompt: String, created: String): String =
+        buildString {
+            append("作者：").append(user).append("\n")
+            val w = item.optInt("width")
+            val h = item.optInt("height")
+            if (w > 0 && h > 0) append("尺寸：").append(w).append("×").append(h).append("\n")
+            item.optString("baseModel").takeIf { it.isNotBlank() }
+                ?.let { append("模型：").append(it).append("\n") }
+            val stats = item.optJSONObject("stats")
+            if (stats != null) {
+                append("点赞 ").append(stats.optInt("likeCount"))
+                append(" · 收藏 ").append(stats.optInt("heartCount"))
+                append(" · 评论 ").append(stats.optInt("commentCount")).append("\n")
+            }
+            if (created.isNotBlank()) append("发布：").append(created).append("\n")
+            append("NSFW：").append(item.optString("nsfwLevel").ifBlank { "?" }).append("\n")
+            val postId = item.optLong("postId", 0L)
+            if (postId > 0L) append("帖子：").append(baseUrl).append("/posts/").append(postId).append("\n")
+            if (prompt.isNotBlank()) append("\n提示词：\n").append(prompt).append("\n")
+            append("\n网页：").append(baseUrl).append("/images/").append(mediaId)
+        }
+
+    // ============================== 解析：模型搜索 ==============================
+
+    private fun parseModels(root: JSONObject): MangasPage {
+        checkError(root)
+        val items = root.optJSONArray("items") ?: throw Exception("Civitai：接口返回异常")
+        val list = ArrayList<SManga>(items.length())
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            list.add(toModelManga(item))
+        }
+        recordCursor(root.optJSONObject("metadata")?.optString("nextCursor").orEmpty())
+        return MangasPage(list, items.length() >= PAGE_SIZE)
+    }
+
+    private fun toModelManga(item: JSONObject): SManga {
+        val modelId = item.optInt("id")
+        val type = item.optString("type")
+        val versions = item.optJSONArray("modelVersions")
+        val baseModel = versions?.optJSONObject(0)?.optString("baseModel").orEmpty()
+        val creator = item.optJSONObject("creator")?.optString("username").orEmpty()
+        return SManga(
+            url = "/api/v1/models?ids=$modelId",
+            title = item.optString("name").ifBlank { "模型 $modelId" },
+            thumbnailUrl = modelCover(item),
+            author = creator,
+            artist = baseModel.takeIf { it.isNotBlank() },
+            description = modelDescribe(item),
+            genres = listOfNotNull(
+                type.takeIf { it.isNotBlank() },
+                baseModel.takeIf { it.isNotBlank() },
+                "模型",
+            ),
+            initialized = false,
+        )
+    }
+
+    private fun modelDescribe(item: JSONObject): String = buildString {
+        item.optString("type").takeIf { it.isNotBlank() }
+            ?.let { append("类型：").append(it).append("\n") }
+        item.optJSONObject("creator")?.optString("username")?.takeIf { it.isNotBlank() }
+            ?.let { append("作者：").append(it).append("\n") }
+        val versions = item.optJSONArray("modelVersions")
+        versions?.optJSONObject(0)?.optString("baseModel")?.takeIf { it.isNotBlank() }
+            ?.let { append("基础模型：").append(it).append("\n") }
+        if (versions != null) append("版本数：").append(versions.length()).append("\n")
+        val stats = item.optJSONObject("stats")
+        if (stats != null) {
+            append("下载 ").append(stats.optInt("downloadCount"))
+            append(" · 点赞 ").append(stats.optInt("thumbsUpCount"))
+            append(" · 评论 ").append(stats.optInt("commentCount")).append("\n")
+        }
+        item.optJSONArray("tags")?.let { tags ->
+            if (tags.length() > 0) {
+                val list = ArrayList<String>()
+                for (i in 0 until minOf(tags.length(), 10)) list.add(tags.optString(i))
+                append("标签：").append(list.joinToString(" / ")).append("\n")
+            }
+        }
+        append("NSFW：").append(if (item.optBoolean("nsfw")) "是" else "否").append("\n")
+        val desc = stripHtml(item.optString("description"))
+        if (desc.isNotBlank()) append("\n简介：\n").append(desc.take(500)).append("\n")
+        append("\n网页：").append(baseUrl).append("/models/").append(item.optInt("id"))
+    }
+
+    private fun modelCover(item: JSONObject): String? {
+        val versions = item.optJSONArray("modelVersions") ?: return null
+        for (i in 0 until versions.length()) {
+            val images = versions.optJSONObject(i)?.optJSONArray("images") ?: continue
+            for (j in 0 until images.length()) {
+                val img = images.optJSONObject(j) ?: continue
+                val u = img.optString("url")
+                if (u.isNotBlank() && img.optString("type") == "image") return u
+            }
+            for (j in 0 until images.length()) {
+                val u = images.optJSONObject(j)?.optString("url").orEmpty()
+                if (u.isNotBlank()) return u
+            }
+        }
+        return null
+    }
+
+    // ============================== 详情 / 章节 ==============================
+
+    override suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val root = fetchJson(baseUrl + manga.url)
+        checkError(root)
+        val item = root.optJSONArray("items")?.optJSONObject(0)
+            ?: throw Exception("Civitai：找不到这个作品")
+        return if (item.has("modelVersions")) {
+            val updated = toModelManga(item).also { it.initialized = true }
+            SMangaUpdate(updated) {
+                if (fetchChapters) modelChapters(item) else emptyList()
+            }
+        } else {
+            val updated = toManga(item).also { it.initialized = true }
+            SMangaUpdate(updated) {
+                if (fetchChapters) imageChapters(item) else emptyList()
+            }
+        }
+    }
+
+    private suspend fun imageChapters(item: JSONObject): List<SChapter> {
+        val id = item.optInt("id")
+        val postId = item.optLong("postId", 0L)
+        if (postId <= 0L) {
+            return listOf(SChapter(url = "/api/v1/images?imageId=$id&nsfw=X", name = "单图", chapterNumber = 1f))
+        }
+        val count = runCatching {
+            fetchJson("$baseUrl/api/v1/images?postId=$postId&limit=100&nsfw=X")
+                .optJSONArray("items")?.length() ?: 1
+        }.getOrDefault(1)
+        return listOf(
+            SChapter(
+                url = "/api/v1/images?postId=$postId&limit=100&nsfw=X",
+                name = "图集 · $count 张",
+                chapterNumber = 1f,
+            ),
+        )
+    }
+
+    private fun modelChapters(model: JSONObject): List<SChapter> = listOf(
+        SChapter(
+            url = "/api/v1/models?ids=${model.optInt("id")}",
+            name = "样图",
+            chapterNumber = 1f,
+        ),
+    )
+
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        val root = fetchJson(baseUrl + chapter.url)
+        checkError(root)
+        return if (chapter.url.contains("/models")) {
+            val model = root.optJSONArray("items")?.optJSONObject(0) ?: return emptyList()
+            modelImages(model).mapIndexed { index, url -> Page(index, url = url, imageUrl = url) }
+        } else {
+            val items = root.optJSONArray("items") ?: return emptyList()
+            val urls = ArrayList<String>(items.length())
+            for (i in 0 until items.length()) {
+                val u = items.optJSONObject(i)?.optString("url").orEmpty()
+                if (u.isNotBlank()) urls.add(u)
+            }
+            urls.mapIndexed { index, url -> Page(index, url = url, imageUrl = url) }
+        }
+    }
+
+    private fun modelImages(model: JSONObject): List<String> {
+        val out = ArrayList<String>()
+        val versions = model.optJSONArray("modelVersions") ?: return out
+        for (i in 0 until versions.length()) {
+            val images = versions.optJSONObject(i)?.optJSONArray("images") ?: continue
+            for (j in 0 until images.length()) {
+                val img = images.optJSONObject(j) ?: continue
+                if (img.optString("type") != "image") continue
+                val u = img.optString("url")
+                if (u.isNotBlank()) out.add(u)
+            }
+        }
+        return out
+    }
+
+    // ============================== 工具 ==============================
+
+    private suspend fun fetchJson(url: String): JSONObject {
+        val body = client.get(url, Fetch.XHR).body.string()
+        return JSONObject(body)
+    }
+
+    private fun checkError(root: JSONObject) {
+        if (root.has("error")) throw Exception("Civitai：接口报错（${root.optString("error").take(80)}）")
+    }
+
+    private fun thumbnailOf(item: JSONObject): String? {
+        item.optJSONObject("thumbnail")?.optString("url")?.takeIf { it.isNotBlank() }?.let { return it }
+        return item.optString("url").takeIf { it.isNotBlank() }
+    }
+
+    private fun promptOf(item: JSONObject): String {
+        val meta = item.optJSONObject("meta") ?: return ""
+        return meta.optString("prompt").trim()
+    }
+
+    private fun stripHtml(s: String): String = s
+        .replace(Regex("(?i)<br\\s*/?>"), "\n")
+        .replace(Regex("(?i)</p>"), "\n")
+        .replace(Regex("<[^>]+>"), " ")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace(Regex("[ \\t]+"), " ")
+        .replace(Regex("\\n{3,}"), "\n\n")
+        .trim()
+
+    private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+
+    private companion object {
+        private const val PAGE_SIZE = 20
+    }
+}
