@@ -58,9 +58,13 @@ class WallpaperEngine(
     override fun searchAnimeParse(response: Response): AnimesPage = parseList(response)
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
-        AnimeFilter.Select<String>("分类", TAG_NAMES),
-        AnimeFilter.Select<String>("时间", DAY_NAMES),
+        TagFilter(),
+        PeriodFilter(),
     )
+
+    private class TagFilter : AnimeFilter.Select<String>("分类", TAG_NAMES)
+
+    private class PeriodFilter : AnimeFilter.Select<String>("时间", DAY_NAMES)
 
     private fun browseUrl(
         page: Int,
