@@ -276,6 +276,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         return SAnime.create().apply {
             setUrlWithoutDomain("/$id.html")
             this.title = title
+            author = authorOf(title)
             thumbnail_url = document.selectFirst("meta[property=og:image]")?.attr("content")
             description = buildDescription(document.selectFirst(ARTICLE_SELECTOR)?.html().orEmpty(), "$baseUrl/$id.html")
             status = SAnime.COMPLETED
@@ -350,6 +351,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
             // 用帖子的正式固定链接（`/937643.html`），「在浏览器打开」才会落到网页而不是接口
             setUrlWithoutDomain("/$id.html")
             this.title = title
+            author = authorOf(title)
             thumbnail_url = coverOf(this@toSAnime) ?: firstImage(html)
             description = plain(optJSONObject("excerpt")?.optString("rendered"))
             genre = categoriesOf(this@toSAnime).joinToString(", ").ifBlank { null }
@@ -410,6 +412,20 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         url.contains(".gif", true) -> "预览 GIF"
         url.contains(".mp4", true) || url.contains(".webm", true) -> "预览视频"
         else -> "预览图"
+    }
+
+    /**
+     * 标题形如「【3D动画/无修正】TY98 大佬 26.11 作品」。
+     * 取分类标签（最后一个 `】`）之后到「大佬」之前的整段作为作者，
+     * 这样「TY98」「ソクラテス」「Mr. No Face」「儒宅 Ruzhai」都能取全。
+     */
+    private fun authorOf(title: String): String? {
+        val marker = title.indexOf("大佬")
+        if (marker <= 0) return null
+        val head = title.substring(0, marker)
+        val segment = if (head.contains("】")) head.substringAfterLast("】") else head
+        val name = segment.trim().trim('【', '】', '[', ']', ' ', '\u3000')
+        return name.takeIf { it.isNotBlank() && it.length <= 40 }
     }
 
     private fun buildDescription(html: String, link: String): String {
