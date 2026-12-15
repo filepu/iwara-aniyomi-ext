@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.all.mhh1
 
+import android.app.AlertDialog
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
@@ -61,6 +62,12 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
     private var lastSignPref by preferences.delegate(PREF_LAST_SIGN, 0L)
 
+    private var signStatusPref by preferences.delegate(PREF_SIGN_STATUS, "")
+
+    private var signStatusDetailPref by preferences.delegate(PREF_SIGN_DETAIL, "")
+
+    private var signStatusPreference: Preference? = null
+
     private fun apiHeaders(): Headers {
         val builder = headers.newBuilder()
         cookiePref.takeIf { it.isNotBlank() }?.let { builder.set("Cookie", it) }
@@ -105,6 +112,23 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
                 }
             },
         )
+        val statusPreference = Preference(screen.context).apply {
+            title = "上次签到结果"
+            summary = signStatusPref.ifBlank { "还没有签到记录" }
+            setOnPreferenceClickListener {
+                val detail = signStatusDetailPref.ifBlank {
+                    signStatusPref.ifBlank { "还没有签到记录" }
+                }
+                AlertDialog.Builder(screen.context)
+                    .setTitle("上次签到结果")
+                    .setMessage(detail)
+                    .setPositiveButton("关闭", null)
+                    .show()
+                true
+            }
+        }
+        signStatusPreference = statusPreference
+        screen.addPreference(statusPreference)
     }
 
     // ============================== 签到 ==============================
@@ -194,7 +218,10 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         val result = runCatching { performSign() }.getOrNull()
         if (result?.success == true) {
             lastSignPref = today
+            recordSignStatus("成功：${result.message}", buildSignDetail(result))
             toast("签到：${result.message}")
+        } else if (result != null) {
+            recordSignStatus("失败：${result.message}", buildSignDetail(result))
         }
     }
 
@@ -211,6 +238,10 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         toast("正在签到…")
         Thread {
             val result = runCatching { performSign() }.getOrNull()
+            val short = result?.let {
+                (if (it.success) "成功：" else "失败：") + it.message
+            } ?: "失败：网络异常"
+            recordSignStatus(short, buildSignDetail(result))
             toast(
                 when {
                     result == null -> "签到失败：网络异常"
@@ -219,6 +250,46 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
                 },
             )
         }.start()
+    }
+
+    private fun recordSignStatus(short: String, detail: String) {
+        signStatusPref = short
+        signStatusDetailPref = detail
+        Handler(Looper.getMainLooper()).post {
+            signStatusPreference?.summary = short
+        }
+    }
+
+    private fun buildSignDetail(result: SignResult?): String = buildString {
+        append("结果：")
+        append(
+            when {
+                result == null -> "网络异常"
+                result.success -> "成功，${result.message}"
+                else -> "失败，${result.message}"
+            },
+        )
+        append("\n\n")
+        append("手填 Cookie：")
+        append(if (cookiePref.isNotBlank()) "已填写" else "未填写")
+        append("\n\nCookieManager（Aniyomi WebView 共享）：\n")
+        append(cookieDiagnostics())
+    }
+
+    private fun cookieDiagnostics(): String {
+        fun describe(url: String): String {
+            val raw = runCatching { CookieManager.getInstance().getCookie(url) }
+                .getOrNull().orEmpty()
+            if (raw.isBlank()) return "无 Cookie"
+            val names = raw.split(';')
+                .map { it.substringBefore('=').trim() }
+                .filter { it.isNotEmpty() }
+            val login = names.any { it.startsWith("wordpress_logged_in_") }
+            return "${names.size} 个（${if (login) "含" else "无"} wordpress_logged_in_）：" +
+                names.joinToString(", ")
+        }
+        return "www.mhh1.com：${describe("$baseUrl/")}\n" +
+            "mhh1.com：${describe("https://mhh1.com/")}"
     }
 
     private fun toast(message: String) {
@@ -528,6 +599,8 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         private const val PREF_AUTO_SIGN = "auto_sign"
         private const val PREF_LAST_SIGN = "last_sign_day"
         private const val PREF_SIGN_URL = "sign_url"
+        private const val PREF_SIGN_STATUS = "sign_status"
+        private const val PREF_SIGN_DETAIL = "sign_detail"
         private val SITE_CONFIG_REGEX = Regex("""var\s+[A-Za-z0-9_]+\s*=\s*\["([A-Za-z0-9+/=.]{500,})"\]""")
         private val NONCE_REGEX = Regex("""_nonce=[0-9a-fA-F]+""")
         private const val DAY_MS = 86_400_000L
