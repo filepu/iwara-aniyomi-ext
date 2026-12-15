@@ -163,7 +163,10 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
             "$url&_nonce=$nonce"
         }
 
-    /** 解出页面里的站点配置；base64 前缀是随机垃圾，点号是站点把 t 替换后的结果。 */
+    /**
+     * 解出页面里的站点配置；base64 前后各有随机垃圾字符，点号是站点把 t 替换后的结果。
+     * 末尾垃圾不一定有几个，逐个裁掉 0~3 个再试（Android 的 Base64 不会像 Python 那样自己忽略）。
+     */
     private fun parseSiteConfig(html: String): JSONObject? {
         val raw = SITE_CONFIG_REGEX.find(html)?.groupValues?.getOrNull(1) ?: return null
         var from = 0
@@ -171,11 +174,14 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
             val start = raw.indexOf("eyJ", from)
             if (start < 0) return null
             val encoded = raw.substring(start).replace('.', 't')
-            val json = runCatching {
-                String(Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8)
-            }.getOrNull()
-            if (json != null) {
-                runCatching { JSONObject(json) }.getOrNull()?.let { return it }
+            for (trim in 0..3) {
+                val candidate = if (trim == 0) encoded else encoded.dropLast(trim)
+                val json = runCatching {
+                    String(Base64.decode(candidate, Base64.DEFAULT), Charsets.UTF_8)
+                }.getOrNull()
+                if (json != null) {
+                    runCatching { JSONObject(json) }.getOrNull()?.let { return it }
+                }
             }
             from = start + 3
         }
