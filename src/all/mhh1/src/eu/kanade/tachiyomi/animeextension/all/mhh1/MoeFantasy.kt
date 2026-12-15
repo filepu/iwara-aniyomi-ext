@@ -4,6 +4,8 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.text.Html
+import android.util.Base64
+import android.webkit.CookieManager
 import android.widget.Toast
 import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
@@ -49,7 +51,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
     private val preferences by getPreferencesLazy()
 
-    /** 站点对非浏览器客户端会跳到 /sign，填了浏览器 Cookie 才能稳定过；留空也能用，但可能被拦。 */
+    /** 站点对非浏览器客户端会跳到 /sign。通常用 Aniyomi 内置 WebView 登录即可共享 Cookie，这里只是手动兜底。 */
     private val cookiePref by preferences.delegate(PREF_COOKIE, "")
 
     private val autoSignPref by preferences.delegate(PREF_AUTO_SIGN, true)
@@ -77,20 +79,20 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
             key = PREF_COOKIE,
             default = "",
             title = "Cookie（可选）",
-            summary = "被站点浏览器验证页拦住时，粘一段登录后的 Cookie 进来",
-            dialogMessage = "浏览器打开 www.mhh1.com 登录后，复制整段 Cookie（含 wordpress_logged_in_…）",
+            summary = "一般不用填：在 Aniyomi 内置 WebView 登录后会自动共享 Cookie；被验证页拦住时可手动粘",
+            dialogMessage = "Aniyomi WebView 里登录 www.mhh1.com 后通常无需填写；外部浏览器可复制整段 Cookie（含 wordpress_logged_in_…）",
         )
         screen.addSwitchPreference(
             key = PREF_AUTO_SIGN,
             default = true,
             title = "自动签到",
-            summary = "每天第一次刷列表时自动签到（需要先填 Cookie）",
+            summary = "每天第一次刷列表时自动签到（使用 WebView 里的登录态，或手动填的 Cookie）",
         )
         screen.addEditTextPreference(
             key = PREF_SIGN_URL,
             default = "",
             title = "签到地址（可选）",
-            summary = "默认已内置，一般不用填；站点换地址或被拦时再改",
+            summary = "默认按站点配置自动获取，一般不用填；站点换地址或被拦时再改",
             dialogMessage = "形如 https://www.mhh1.com/wp-admin/admin-ajax.php?action=xxxxxxxx&type=goSign",
         )
         screen.addPreference(
@@ -108,24 +110,47 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
     // ============================== 签到 ==============================
 
     /**
-     * 签到 = 带 Cookie 请求 `admin-ajax.php?action=<goSign>&type=goSign&_nonce=<nonce>`。
-     * action 是站点固定的，nonce 是会话相关、会过期，所以每次先从页面里抓一个新的 nonce，
-     * 抓不到就直接用上次的地址试。
+     * 页面把站点配置放在一段混淆过的 base64 内联脚本里：
+     *   var <随机名> = ["<17 位随机前缀><base64，其中 t 被替换成 .>"];
+     * 配置里有 `requestUrl`（带 action 的 AJAX 地址）和 `customPointSignDaily.id`。
+     * 先请求 requestUrl 拿到本次会话的 `_nonce`，再请求签到 action。
+     * 站点旧版把 `_nonce=` 直接写在 HTML 里，现在没有了，所以旧写法会静默失败。
      */
-    private fun performSign(): String? {
-        val endpoint = signUrlPref.trim().takeIf { it.startsWith("http") } ?: SIGN_ENDPOINT
-        val attempts = nonceCandidates().map { nonce ->
-            if (nonce == null) endpoint else withNonce(endpoint, nonce)
-        }.distinct()
+    private fun performSign(): SignResult {
+        val html = runCatching { requestWithCookie("$baseUrl/") }.getOrNull()
+            ?: return SignResult(false, "首页请求失败")
+        val config = parseSiteConfig(html)
+            ?: return SignResult(false, "页面里没找到站点配置（可能被浏览器验证页拦住了）")
 
-        for (url in attempts) {
-            val body = runCatching { requestWithCookie(url) }.getOrNull() ?: continue
-            val json = runCatching { JSONObject(body) }.getOrNull() ?: continue
-            val msg = json.optString("msg")
-            if (json.optInt("code", -1) == 0) return msg.ifBlank { "签到成功" }
-            if (msg.contains("已签到") || msg.contains("已簽到") || msg.contains("已经签到")) return msg
+        val requestUrl = config.optString("requestUrl")
+        val state = requestUrl.takeIf { it.startsWith("http") }
+            ?.let { runCatching { JSONObject(requestWithCookie(it)) }.getOrNull() }
+        if (state?.optJSONObject("user")?.optBoolean("isLoggedIn") == false) {
+            return SignResult(false, "未检测到登录状态（WebView 登录可能已过期，或 Cookie 没带上）")
         }
-        return null
+        val nonce = state?.optString("_nonce").orEmpty()
+
+        val custom = signUrlPref.trim().takeIf { it.startsWith("http") }
+        val signId = config.optJSONObject("customPointSignDaily")?.optString("id")
+            ?.takeIf { it.isNotBlank() }
+        val fetchUrl = config.optString("fetchUrl")
+            .takeIf { it.startsWith("http") }
+            ?: "$baseUrl/wp-admin/admin-ajax.php"
+        val endpoint = custom
+            ?: signId?.let { "$fetchUrl?action=$it&type=goSign" }
+            ?: return SignResult(false, "站点没有返回签到入口（可能未登录，或站点已关闭签到）")
+        val url = nonce.takeIf { it.isNotBlank() }?.let { withNonce(endpoint, it) } ?: endpoint
+
+        val body = runCatching { requestWithCookie(url) }.getOrNull()
+            ?: return SignResult(false, "签到请求失败")
+        val json = runCatching { JSONObject(body) }.getOrNull()
+            ?: return SignResult(false, "签到接口返回了非 JSON（签到地址可能已过期）")
+        val msg = json.optString("msg")
+        val code = json.optInt("code", -1)
+        if (code == 0 || msg.contains("已签到") || msg.contains("已簽到") || msg.contains("已经签到")) {
+            return SignResult(true, msg.ifBlank { "签到成功" })
+        }
+        return SignResult(false, msg.ifBlank { "服务器返回 code=$code" })
     }
 
     private fun requestWithCookie(url: String): String =
@@ -133,41 +158,60 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
     private fun withNonce(url: String, nonce: String): String =
         if (url.contains("_nonce=")) {
-            url.replace(Regex("""_nonce=[0-9a-fA-F]+"""), "_nonce=$nonce")
+            url.replace(NONCE_REGEX, "_nonce=$nonce")
         } else {
             "$url&_nonce=$nonce"
         }
 
-    /** 首页 / 账户页里能抓到的 nonce（可能有好几个，逐个试），最后再试不带 nonce。 */
-    private fun nonceCandidates(): List<String?> {
-        val nonces = mutableListOf<String>()
-        for (page in listOf("$baseUrl/", "$baseUrl/account")) {
-            val html = runCatching { requestWithCookie(page) }.getOrNull() ?: continue
-            NONCE_REGEX.findAll(html).forEach { match ->
-                val nonce = match.groupValues[1]
-                if (nonce.isNotBlank() && !nonces.contains(nonce)) nonces.add(nonce)
+    /** 解出页面里的站点配置；base64 前缀是随机垃圾，点号是站点把 t 替换后的结果。 */
+    private fun parseSiteConfig(html: String): JSONObject? {
+        val raw = SITE_CONFIG_REGEX.find(html)?.groupValues?.getOrNull(1) ?: return null
+        var from = 0
+        while (true) {
+            val start = raw.indexOf("eyJ", from)
+            if (start < 0) return null
+            val encoded = raw.substring(start).replace('.', 't')
+            val json = runCatching {
+                String(Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8)
+            }.getOrNull()
+            if (json != null) {
+                runCatching { JSONObject(json) }.getOrNull()?.let { return it }
             }
-            if (nonces.size >= 6) break
+            from = start + 3
         }
-        return if (nonces.isEmpty()) listOf(null) else nonces.take(6).map { it as String? } + listOf(null)
     }
 
     private fun maybeDailySign() {
-        if (!autoSignPref || cookiePref.isBlank()) return
+        if (!autoSignPref || !hasLoginCookie()) return
         val today = System.currentTimeMillis() / DAY_MS
         if (lastSignPref == today) return
-        val message = runCatching { performSign() }.getOrNull()
-        if (message != null) {
+        val result = runCatching { performSign() }.getOrNull()
+        if (result?.success == true) {
             lastSignPref = today
-            toast("签到：$message")
+            toast("签到：${result.message}")
         }
+    }
+
+    /** 手动 Cookie 或 Aniyomi WebView 登录后的 WordPress 登录 Cookie。 */
+    private fun hasLoginCookie(): Boolean {
+        if (cookiePref.isNotBlank()) return true
+        val cookies = runCatching {
+            CookieManager.getInstance().getCookie("$baseUrl/")
+        }.getOrNull().orEmpty()
+        return cookies.contains("wordpress_logged_in_")
     }
 
     private fun signNow() {
         toast("正在签到…")
         Thread {
-            val message = runCatching { performSign() }.getOrNull()
-            toast(message?.let { "签到：$it" } ?: "签到失败：请检查 Cookie 是否有效，或签到地址是否过期")
+            val result = runCatching { performSign() }.getOrNull()
+            toast(
+                when {
+                    result == null -> "签到失败：网络异常"
+                    result.success -> "签到：${result.message}"
+                    else -> "签到失败：${result.message}"
+                },
+            )
         }.start()
     }
 
@@ -467,6 +511,8 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
+    private data class SignResult(val success: Boolean, val message: String)
+
     private class BoardFilter : AnimeFilter.Select<String>("板块", BOARD_NAMES)
 
     companion object {
@@ -476,12 +522,11 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         private const val PREF_AUTO_SIGN = "auto_sign"
         private const val PREF_LAST_SIGN = "last_sign_day"
         private const val PREF_SIGN_URL = "sign_url"
-        private const val SIGN_ENDPOINT =
-            "https://www.mhh1.com/wp-admin/admin-ajax.php?action=9f9fa05823795c1c74e8c27e8d5e6930&type=goSign"
-        private val NONCE_REGEX = Regex("""_nonce=([0-9a-fA-F]{6,20})""")
+        private val SITE_CONFIG_REGEX = Regex("""var\s+[A-Za-z0-9_]+\s*=\s*\["([A-Za-z0-9+/=.]{500,})"\]""")
+        private val NONCE_REGEX = Regex("""_nonce=[0-9a-fA-F]+""")
         private const val DAY_MS = 86_400_000L
         private const val SIGN_MESSAGE =
-            "萌幻之乡：站点返回了浏览器验证页（/sign）。请在插件设置里填入浏览器 Cookie，或稍后再试。"
+            "萌幻之乡：站点返回了浏览器验证页（/sign）。请先在 Aniyomi 的 WebView 里登录，或稍后再试。"
 
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
