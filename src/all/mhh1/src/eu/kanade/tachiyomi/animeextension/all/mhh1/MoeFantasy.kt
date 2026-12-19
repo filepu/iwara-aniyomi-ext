@@ -40,6 +40,7 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 /**
  * mhh1.com (萌幻之乡) — a WordPress resource board (新番 / 游戏 / 漫画 / 图集 / 音乐 …).
@@ -505,7 +506,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         if (data != null) {
             val anime = data.toSAnime() ?: throw Exception("萌幻之乡：详情接口缺少编号")
             val html = data.optJSONObject("content")?.optString("rendered").orEmpty()
-            anime.description = buildDescription(html, data.optString("link"))
+            anime.description = buildDescription(html, data.optString("link"), postTimeText(data.optString("date_gmt")))
             if (anime.thumbnail_url.isNullOrBlank()) anime.thumbnail_url = firstMedia(html)
             return anime
         }
@@ -518,12 +519,19 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
             ?.ifBlank { null }
             ?: document.selectFirst("h1")?.text()
             ?: throw Exception("萌幻之乡：详情页解析失败")
+        val published = postTimeText(
+            document.selectFirst("meta[property=article:published_time]")?.attr("content").orEmpty(),
+        )
         return SAnime.create().apply {
             setUrlWithoutDomain("/$id.html")
             this.title = title
             author = authorOf(title)
             thumbnail_url = document.selectFirst("meta[property=og:image]")?.attr("content")
-            description = buildDescription(document.selectFirst(ARTICLE_SELECTOR)?.html().orEmpty(), "$baseUrl/$id.html")
+            description = buildDescription(
+                document.selectFirst(ARTICLE_SELECTOR)?.html().orEmpty(),
+                "$baseUrl/$id.html",
+                published,
+            )
             status = SAnime.COMPLETED
         }
     }
@@ -591,6 +599,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
         val html = optJSONObject("content")?.optString("rendered").orEmpty()
         val title = plain(optJSONObject("title")?.optString("rendered")).ifBlank { "无标题" }
+        val published = postTimeText(optString("date_gmt"))
 
         return SAnime.create().apply {
             // 用帖子的正式固定链接（`/937643.html`），「在浏览器打开」才会落到网页而不是接口
@@ -598,7 +607,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
             this.title = title
             author = authorOf(title)
             thumbnail_url = coverOf(this@toSAnime) ?: firstImage(html)
-            description = plain(optJSONObject("excerpt")?.optString("rendered"))
+            description = withPostTime(plain(optJSONObject("excerpt")?.optString("rendered")), published)
             genre = categoriesOf(this@toSAnime).joinToString(", ").ifBlank { null }
             status = SAnime.COMPLETED
         }
@@ -673,7 +682,33 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         return name.takeIf { it.isNotBlank() && it.length <= 40 }
     }
 
-    private fun buildDescription(html: String, link: String): String {
+    private fun withPostTime(text: String, published: String?): String = buildString {
+        if (published != null) append("发布时间：").append(published).append("\n\n")
+        append(text)
+    }.trim()
+
+    /** WordPress 的 date_gmt 是 UTC；文章页 meta 带 +00:00，统一转成站点使用的北京时间显示。 */
+    private fun postTimeText(raw: String): String? {
+        val value = raw.trim()
+        if (value.isEmpty()) return null
+        val base = POST_TIME_BASE_REGEX.find(value)?.groupValues?.get(1) ?: return null
+        val zone = ZONE_SUFFIX_REGEX.find(value)
+        val offsetMinutes = zone?.let {
+            val sign = if (it.groupValues[1] == "-") -1 else 1
+            sign * (it.groupValues[2].toInt() * 60 + it.groupValues[3].toInt())
+        } ?: 0
+        val parsed = runCatching {
+            SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }.parse(base)
+        }.getOrNull() ?: return null
+        val utcMillis = parsed.time - offsetMinutes * 60_000L
+        return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("Asia/Shanghai")
+        }.format(Date(utcMillis))
+    }
+
+    private fun buildDescription(html: String, link: String, published: String? = null): String {
         val text = plain(html)
         val body = if (text.length > DESCRIPTION_LIMIT) {
             text.take(DESCRIPTION_LIMIT) + "…"
@@ -681,6 +716,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
             text
         }
         return buildString {
+            if (published != null) append("发布时间：").append(published).append("\n\n")
             append(body)
             if (link.isNotBlank()) {
                 append("\n\n原帖：").append(link)
@@ -741,10 +777,12 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
         // `_links` 必须一起要，否则 WP 不会把 `_embedded.wp:featuredmedia` 塞进来；
         // `content` 也在列表里取一份，很多帖子没有特色图，用正文第一张图当封面。
-        private const val FIELDS = "id,link,title,date,excerpt,content,featured_media,categories,_links,_embedded"
-        private const val DETAIL_FIELDS = "id,link,title,date,content,excerpt,featured_media,categories,_links,_embedded"
+        private const val FIELDS = "id,link,title,date,date_gmt,excerpt,content,featured_media,categories,_links,_embedded"
+        private const val DETAIL_FIELDS = "id,link,title,date,date_gmt,content,excerpt,featured_media,categories,_links,_embedded"
 
         private val ID_REGEX = Regex("""\d{1,19}""")
+        private val POST_TIME_BASE_REGEX = Regex("""^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})""")
+        private val ZONE_SUFFIX_REGEX = Regex("""([+-])(\d{2}):(\d{2})$""")
         private val IMG_REGEX = Regex("""<img[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         private val MEDIA_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".webm")
         private val PLAYABLE_EXTENSIONS = listOf(".gif", ".mp4", ".webm", ".m3u8")
