@@ -78,27 +78,20 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     // ============================== Catalogue ==============================
 
     override fun popularAnimeRequest(page: Int): Request =
-        GET(listUrl(page, "trending", ""), headers)
+        GET(listUrl(page, "trending", ""), apiHeaders())
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
-        val page = parseList(response)
-        val filters = titleFilters()
-        if (filters.isEmpty()) return page
-        return AnimesPage(
-            page.animes.filterNot { anime -> filters.any { anime.title.contains(it, ignoreCase = true) } },
-            page.hasNextPage,
-        )
-    }
+    override fun popularAnimeParse(response: Response): AnimesPage =
+        applyTitleFilters(parseList(response))
 
     // Logged-in users get followed uploaders here; without login, keep the public latest feed.
     override fun latestUpdatesRequest(page: Int): Request =
-        if (hasCredentials()) subscribedVideosRequest(page) else GET(listUrl(page, "date", ""), headers)
+        if (hasCredentials()) subscribedVideosRequest(page) else GET(listUrl(page, "date", ""), apiHeaders())
 
     override fun latestUpdatesParse(response: Response): AnimesPage {
         if (response.request.url.queryParameter("subscribed") != "true") {
-            return parseList(response)
+            return applyTitleFilters(parseList(response))
         }
-        if (response.isSuccessful) return parseList(response)
+        if (response.isSuccessful) return applyTitleFilters(parseList(response))
 
         val errorBody = response.bodyString()
         val authRejected = response.code == 401 ||
@@ -112,7 +105,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         val page = (response.request.url.queryParameter("page")?.toIntOrNull() ?: 0) + 1
         val retry = subscribedVideosRequest(page)
         client.newCall(retry).execute().use { retryResponse ->
-            if (retryResponse.isSuccessful) return parseList(retryResponse)
+            if (retryResponse.isSuccessful) return applyTitleFilters(parseList(retryResponse))
             throw Exception(
                 "Iwara 订阅更新加载失败（HTTP ${retryResponse.code}）：" +
                     apiErrorMessage(retryResponse.bodyString(), retryResponse.code),
@@ -129,15 +122,15 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
             if (target == TARGET_AUTHOR) {
                 // Only the user index knows uploader names; the video index matches titles and
                 // tags, so an author name would always answer with an empty list.
-                return GET(userSearchUrl(page, query), headers)
+                return GET(userSearchUrl(page, query), apiHeaders())
             }
             return GET(
                 searchUrl(page, query, SEARCH_SORT_VALUES.getOrNull(sortIndex).orEmpty(), target),
-                headers,
+                apiHeaders(),
             )
         }
         val sort = SORT_VALUES.getOrNull(sortIndex) ?: SORT_VALUES[0]
-        return GET(listUrl(page, if (sort == "relevance") "trending" else sort, ""), headers)
+        return GET(listUrl(page, if (sort == "relevance") "trending" else sort, ""), apiHeaders())
     }
 
     override fun searchAnimeParse(response: Response): AnimesPage {
@@ -211,7 +204,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     private fun fetchUsers(query: String): JSONArray {
         val cached = userSearchCache[query]
         if (cached != null) return JSONArray(cached)
-        val request = GET(userSearchUrl(1, query), headers)
+        val request = GET(userSearchUrl(1, query), apiHeaders())
         val body = client.newCall(request).execute().use { probe ->
             if (probe.isSuccessful) probe.bodyString() else "{}"
         }
@@ -289,7 +282,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
             .addQueryParameter("limit", PAGE_SIZE.toString())
             .addQueryParameter("sort", "date")
             .build()
-        val fetched = client.newCall(GET(url.toString(), headers)).execute()
+        val fetched = client.newCall(GET(url.toString(), apiHeaders())).execute()
         if (!fetched.isSuccessful) {
             fetched.close()
             return JSONArray()
@@ -481,6 +474,10 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     }
 
     // ============================== Details ==============================
+
+    /** The app's WebView action uses this, so point it at the website instead of the API. */
+    override fun getAnimeUrl(anime: SAnime): String =
+        "$baseUrl/video/${anime.url.substringAfterLast('/')}"
 
     override fun animeDetailsRequest(anime: SAnime): Request =
         GET("$apiUrl/video/${anime.url.substringAfterLast('/')}", apiHeaders())
@@ -721,10 +718,10 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
 
         EditTextPreference(screen.context).apply {
             key = KEY_POPULAR_TITLE_FILTERS
-            title = "热门标题过滤词"
+            title = "标题过滤词"
             summary = titleFilterSummary(preferences.getString(KEY_POPULAR_TITLE_FILTERS, "").orEmpty())
             setDefaultValue("")
-            dialogMessage = "标题包含任意一个词时隐藏（不区分大小写）。多个词用逗号分隔；留空不过滤。仅对热门列表生效。"
+            dialogMessage = "标题包含任意一个词时隐藏（不区分大小写）。多个词用逗号分隔；留空不过滤。对热门和最近更新列表生效。"
             setOnPreferenceChangeListener { preference, newValue ->
                 preference.summary = titleFilterSummary(newValue.toString())
                 true
@@ -750,15 +747,25 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
 
     // ============================== Helpers ==============================
 
+    /** Hides matching titles from the public hot feed and the latest/subscribed feed. */
+    private fun applyTitleFilters(page: AnimesPage): AnimesPage {
+        val filters = titleFilters()
+        if (filters.isEmpty()) return page
+        return AnimesPage(
+            page.animes.filterNot { anime -> filters.any { anime.title.contains(it, ignoreCase = true) } },
+            page.hasNextPage,
+        )
+    }
+
     private fun titleFilters(): List<String> =
         splitTitleFilters(preferences.getString(KEY_POPULAR_TITLE_FILTERS, "").orEmpty())
 
     private fun titleFilterSummary(raw: String): String {
         val count = splitTitleFilters(raw).size
         return if (count == 0) {
-            "仅热门流生效；用逗号分隔多个词，留空不过滤"
+            "热门和最近更新生效；用逗号分隔多个词，留空不过滤"
         } else {
-            "仅热门流生效；已设置 $count 个词"
+            "热门和最近更新生效；已设置 $count 个词"
         }
     }
 
