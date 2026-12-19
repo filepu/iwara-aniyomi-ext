@@ -326,6 +326,10 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         .set("Authorization", "Bearer $token")
         .build()
 
+    /** Uses the saved account for every API call that can expose login-only videos. */
+    private fun apiHeaders(): Headers =
+        if (hasCredentials()) authHeaders(accessToken()) else headers
+
     /**
      * Iwara's site exchanges the short-lived login token for an access token and refreshes that
      * access token every 10 minutes. Same flow here, cached in memory so each feed page does not
@@ -479,7 +483,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     // ============================== Details ==============================
 
     override fun animeDetailsRequest(anime: SAnime): Request =
-        GET("$apiUrl/video/${anime.url.substringAfterLast('/')}", headers)
+        GET("$apiUrl/video/${anime.url.substringAfterLast('/')}", apiHeaders())
 
     override fun animeDetailsParse(response: Response): SAnime {
         val data = JSONObject(response.bodyString())
@@ -507,7 +511,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         val reason = when {
             "private" in error -> "私有视频，只有作者本人可见"
             "notfound" in error || "not_found" in error -> "视频不存在（可能已删除）"
-            else -> "视频不可见（私密、已删除或需要登录）"
+            else -> "视频不可见（私密、已删除，或需要在设置里登录 Iwara 账号）"
         }
         return if (author == null) "Iwara: $reason" else "Iwara: $reason（作者：$author）"
     }
@@ -606,18 +610,18 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     override suspend fun getVideoList(hoster: Hoster): List<Video> {
         val videoId = hoster.hosterUrl.substringAfterLast('/')
         val detail = JSONObject(
-            client.newCall(GET("$apiUrl/video/$videoId", headers)).awaitSuccess().bodyString(),
+            client.newCall(GET("$apiUrl/video/$videoId", apiHeaders())).awaitSuccess().bodyString(),
         )
 
         val fileUrl = detail.optStringOrNull("fileUrl")
         if (fileUrl.isNullOrBlank()) {
-            throw Exception("Iwara: 视频不可用（可能已删除、私密，或需要登录）")
+            throw Exception("Iwara: 视频不可用（可能已删除、私密，或需要在设置里登录 Iwara 账号）")
         }
 
         val url = fileUrl.toHttpUrl()
         val expires = url.queryParameter("expires").orEmpty()
         val lastSegment = url.pathSegments.lastOrNull().orEmpty()
-        val fileHeaders = headers.newBuilder()
+        val fileHeaders = apiHeaders().newBuilder()
             .set("X-Version", sha1("${lastSegment}_${expires}_$X_VERSION_SALT"))
             .build()
 
