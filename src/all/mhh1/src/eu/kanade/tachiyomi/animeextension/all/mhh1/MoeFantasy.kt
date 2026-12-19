@@ -26,13 +26,18 @@ import keiyoushi.utils.addEditTextPreference
 import keiyoushi.utils.addSwitchPreference
 import keiyoushi.utils.delegate
 import keiyoushi.utils.getPreferencesLazy
+import okhttp3.CookieJar
 import okhttp3.Headers
 import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
+import java.net.URLDecoder
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * mhh1.com (萌幻之乡) — a WordPress resource board (新番 / 游戏 / 漫画 / 图集 / 音乐 …).
@@ -67,6 +72,11 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
     private var signStatusDetailPref by preferences.delegate(PREF_SIGN_DETAIL, "")
 
     private var signStatusPreference: Preference? = null
+
+    /** 不使用 CookieJar，改用 CookieManager 的原始 Cookie 字符串，避免单个 Cookie 解析失败被丢掉。 */
+    private val rawClient by lazy {
+        client.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
+    }
 
     private fun apiHeaders(): Headers {
         val builder = headers.newBuilder()
@@ -141,44 +151,81 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
      * 站点旧版把 `_nonce=` 直接写在 HTML 里，现在没有了，所以旧写法会静默失败。
      */
     private fun performSign(): SignResult {
-        val html = runCatching { requestWithCookie("$baseUrl/") }.getOrNull()
-            ?: return SignResult(false, "首页请求失败")
-        val config = parseSiteConfig(html)
-            ?: return SignResult(false, "页面里没找到站点配置（可能被浏览器验证页拦住了）")
+        val debug = StringBuilder()
+        val home = runCatching { requestWithCookieInfo("$baseUrl/") }.getOrNull()
+            ?: return SignResult(false, "首页请求失败", debug.toString())
+        val homeTitle = Jsoup.parse(home.body).title().ifBlank { "(无标题)" }
+        debug.append("首页：HTTP ").append(home.code).append("，标题「").append(homeTitle).append("」\n")
+        val config = parseSiteConfig(home.body)
+            ?: return SignResult(false, "页面里没找到站点配置（可能被浏览器验证页拦住了）", debug.toString())
 
         val requestUrl = config.optString("requestUrl")
-        val state = requestUrl.takeIf { it.startsWith("http") }
-            ?.let { runCatching { JSONObject(requestWithCookie(it)) }.getOrNull() }
-        if (state?.optJSONObject("user")?.optBoolean("isLoggedIn") == false) {
-            return SignResult(false, "未检测到登录状态（WebView 登录可能已过期，或 Cookie 没带上）")
-        }
-        val nonce = state?.optString("_nonce").orEmpty()
-
-        val custom = signUrlPref.trim().takeIf { it.startsWith("http") }
         val signId = config.optJSONObject("customPointSignDaily")?.optString("id")
             ?.takeIf { it.isNotBlank() }
+        debug.append("配置：requestUrl=").append(if (requestUrl.startsWith("http")) "有" else "无")
+            .append("，签到入口=").append(if (signId != null) "有" else "无")
+            .append("，fetchUrl=").append(if (config.optString("fetchUrl").startsWith("http")) "有" else "无")
+            .append("\n")
+        val stateResponse = requestUrl.takeIf { it.startsWith("http") }
+            ?.let { runCatching { requestWithCookieInfo(it) }.getOrNull() }
+        val state = stateResponse?.let { runCatching { JSONObject(it.body) }.getOrNull() }
+        val loggedIn = state?.optJSONObject("user")?.optBoolean("isLoggedIn")
+        val nonce = state?.optString("_nonce").orEmpty()
+        debug.append("requestUrl：HTTP ").append(stateResponse?.code ?: "-")
+            .append("，isLoggedIn=").append(loggedIn)
+            .append("，_nonce=").append(if (nonce.isNotBlank()) "有" else "无")
+            .append("\n")
+        debug.append("Cookie：").append(cookieExpiryText()).append("\n")
+        if (loggedIn == false) {
+            // 诊断：同样的地址换回原来的 CookieJar，判断是 Cookie 没解析/没带，还是站点不认。
+            if (requestUrl.startsWith("http")) {
+                val jarLoggedIn = runCatching {
+                    client.newCall(GET(requestUrl, apiHeaders())).execute().use { response ->
+                        JSONObject(response.body.string())
+                            .optJSONObject("user")?.optBoolean("isLoggedIn")
+                    }
+                }.getOrNull()
+                debug.append("CookieJar 请求：isLoggedIn=").append(jarLoggedIn).append("\n")
+            }
+            return SignResult(false, "未检测到登录状态（WebView 登录可能已过期，或 Cookie 没带上）", debug.toString())
+        }
+
+        val custom = signUrlPref.trim().takeIf { it.startsWith("http") }
         val fetchUrl = config.optString("fetchUrl")
             .takeIf { it.startsWith("http") }
             ?: "$baseUrl/wp-admin/admin-ajax.php"
         val endpoint = custom
             ?: signId?.let { "$fetchUrl?action=$it&type=goSign" }
-            ?: return SignResult(false, "站点没有返回签到入口（可能未登录，或站点已关闭签到）")
+            ?: return SignResult(false, "站点没有返回签到入口（可能未登录，或站点已关闭签到）", debug.toString())
         val url = nonce.takeIf { it.isNotBlank() }?.let { withNonce(endpoint, it) } ?: endpoint
 
         val body = runCatching { requestWithCookie(url) }.getOrNull()
-            ?: return SignResult(false, "签到请求失败")
+            ?: return SignResult(false, "签到请求失败", debug.toString())
         val json = runCatching { JSONObject(body) }.getOrNull()
-            ?: return SignResult(false, "签到接口返回了非 JSON（签到地址可能已过期）")
+            ?: return SignResult(false, "签到接口返回了非 JSON（签到地址可能已过期）", debug.toString())
         val msg = json.optString("msg")
         val code = json.optInt("code", -1)
         if (code == 0 || msg.contains("已签到") || msg.contains("已簽到") || msg.contains("已经签到")) {
-            return SignResult(true, msg.ifBlank { "签到成功" })
+            return SignResult(true, msg.ifBlank { "签到成功" }, debug.toString())
         }
-        return SignResult(false, msg.ifBlank { "服务器返回 code=$code" })
+        return SignResult(false, msg.ifBlank { "服务器返回 code=$code" }, debug.toString())
     }
 
-    private fun requestWithCookie(url: String): String =
-        client.newCall(GET(url, apiHeaders())).execute().use { it.body.string() }
+    /** 直接把 CookieManager 里的整段 Cookie 作为请求头发出，绕开 OkHttp 对单个 Cookie 的解析。 */
+    private fun requestWithCookieInfo(url: String): HttpText {
+        val cookie = if (cookiePref.isNotBlank()) {
+            cookiePref
+        } else {
+            runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull().orEmpty()
+        }
+        val requestHeaders = apiHeaders().newBuilder()
+        if (cookie.isNotBlank()) requestHeaders.set("Cookie", cookie)
+        return rawClient.newCall(GET(url, requestHeaders.build())).execute().use {
+            HttpText(it.code, it.request.url.toString(), it.body.string())
+        }
+    }
+
+    private fun requestWithCookie(url: String): String = requestWithCookieInfo(url).body
 
     private fun withNonce(url: String, nonce: String): String =
         if (url.contains("_nonce=")) {
@@ -272,7 +319,13 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         append("\n\n")
         append("手填 Cookie：")
         append(if (cookiePref.isNotBlank()) "已填写" else "未填写")
-        append("\n\nCookieManager（Aniyomi WebView 共享）：\n")
+        append("\n\n")
+        val debug = result?.debug
+        if (!debug.isNullOrBlank()) {
+            append(debug)
+            append("\n")
+        }
+        append("CookieManager（Aniyomi WebView 共享）：\n")
         append(cookieDiagnostics())
     }
 
@@ -290,6 +343,32 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         }
         return "www.mhh1.com：${describe("$baseUrl/")}\n" +
             "mhh1.com：${describe("https://mhh1.com/")}"
+    }
+
+    /** 登录 Cookie 的过期时间；只显示有效期，不显示 Cookie 内容。 */
+    private fun cookieExpiryText(): String {
+        val raw = if (cookiePref.isNotBlank()) {
+            cookiePref
+        } else {
+            runCatching { CookieManager.getInstance().getCookie("$baseUrl/") }.getOrNull().orEmpty()
+        }
+        val value = raw.split(';')
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("wordpress_logged_in_") }
+            ?.substringAfter('=', "")
+            .orEmpty()
+        if (value.isBlank()) return "无 wordpress_logged_in_"
+        val decoded = runCatching { URLDecoder.decode(value, "UTF-8") }.getOrElse { value }
+        val expiration = decoded.split('|').getOrNull(1)?.toLongOrNull()
+            ?: return "无法解析登录 Cookie 有效期"
+        val expiresAt = expiration * 1000
+        val text = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(expiresAt))
+        val remaining = expiresAt - System.currentTimeMillis()
+        return if (remaining <= 0) {
+            "登录 Cookie 已于 $text 过期"
+        } else {
+            "登录 Cookie 有效期至 $text（剩余 ${(remaining + 86_399_999) / 86_400_000} 天）"
+        }
     }
 
     private fun toast(message: String) {
@@ -588,7 +667,9 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
-    private data class SignResult(val success: Boolean, val message: String)
+    private data class SignResult(val success: Boolean, val message: String, val debug: String = "")
+
+    private data class HttpText(val code: Int, val url: String, val body: String)
 
     private class BoardFilter : AnimeFilter.Select<String>("板块", BOARD_NAMES)
 
