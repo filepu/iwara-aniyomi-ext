@@ -53,10 +53,10 @@
   {
     "name": "Aniyomi: Iwara",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.iwara",
-    "apk": "aniyomi-all.iwara-v16.14.apk",
+    "apk": "aniyomi-all.iwara-v16.15.apk",
     "lang": "all",
-    "code": 14,
-    "version": "16.14",
+    "code": 15,
+    "version": "16.15",
     "nsfw": 1,
     "sources": [
       {
