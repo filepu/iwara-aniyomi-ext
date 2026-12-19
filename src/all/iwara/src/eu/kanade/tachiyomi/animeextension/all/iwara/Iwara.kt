@@ -115,6 +115,15 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val sortIndex = (filters.find { it is SortFilter } as? SortFilter)?.state ?: 0
+        val tag = normalizeTag((filters.find { it is TagFilter } as? TagFilter)?.state.orEmpty())
+        if (tag.isNotEmpty()) {
+            // Exact tag listing: the website uses /videos?tags=<id>, not the keyword index.
+            val sort = SORT_VALUES.getOrNull(sortIndex) ?: SORT_VALUES[0]
+            return GET(
+                tagListUrl(page, if (sort == "relevance") "trending" else sort, tag),
+                apiHeaders(),
+            )
+        }
         // Text search lives on a different endpoint; "/videos?query=" silently ignores the
         // query and answers with the default catalogue, so it must never be used for search.
         if (query.isNotBlank()) {
@@ -145,6 +154,8 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         }
 
         val result = parseList(response)
+        // Exact tag listings come from /videos?tags=; never mix in the author index.
+        if (url.queryParameter("tags") != null) return result
         val target = url.queryParameter(MARKER_TARGET)?.toIntOrNull() ?: TARGET_AUTO
         if (target == TARGET_VIDEO_ONLY) return result
 
@@ -177,6 +188,19 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         }
         return builder.build().toString()
     }
+
+    private fun tagListUrl(page: Int, sort: String, tag: String): String =
+        "$apiUrl/videos".toHttpUrl().newBuilder()
+            .addQueryParameter("page", (page - 1).coerceAtLeast(0).toString())
+            .addQueryParameter("limit", PAGE_SIZE.toString())
+            .addQueryParameter("sort", sort)
+            .addQueryParameter("tags", tag)
+            .addQueryParameter("rating", "all")
+            .build()
+            .toString()
+
+    private fun normalizeTag(raw: String): String =
+        raw.trim().lowercase(Locale.US).replace(Regex("\\s+"), "_")
 
     private fun searchUrl(page: Int, query: String, sort: String, target: Int): String {
         val builder = "$apiUrl/search".toHttpUrl().newBuilder()
@@ -681,12 +705,16 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
         AnimeFilter.Header("搜索结果会用这里的排序；按名称搜索时 relevance 才有效"),
         SortFilter("Sort", SORT_LABELS),
+        AnimeFilter.Header("按标签搜索：填标签名后应用；填了会忽略搜索框关键词和作者目标"),
+        TagFilter("标签（留空则按关键词搜索）"),
         AnimeFilter.Header("搜作者：输入作者名/用户名，直接列出该作者的投稿"),
         TargetFilter("搜索目标", TARGET_LABELS),
     )
 
     internal class SortFilter(name: String, labels: Array<String>) :
         AnimeFilter.Select<String>(name, labels)
+
+    internal class TagFilter(name: String) : AnimeFilter.Text(name)
 
     internal class TargetFilter(name: String, labels: Array<String>) :
         AnimeFilter.Select<String>(name, labels)
