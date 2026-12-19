@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.all.iwara
 
+import android.text.InputType
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
@@ -17,11 +18,14 @@ import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.awaitSuccess
 import keiyoushi.annotation.Source
+import keiyoushi.utils.addEditTextPreference
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.getPreferencesLazy
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
@@ -43,6 +47,14 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
 
     private val preferences by getPreferencesLazy()
 
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    private val authLock = Any()
+    private var authKey: String? = null
+    private var authRefreshToken: String? = null
+    private var authAccessToken: String? = null
+    private var authAccessTokenExpiresAt = 0L
+
     // The user index is queried on every search page; the answer only changes when the query does.
     private val userSearchCache = ConcurrentHashMap<String, String>()
 
@@ -60,6 +72,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
         .set("Referer", "$baseUrl/")
         .set("Origin", baseUrl)
+        .set("X-Site", "www.iwara.tv")
         .set("Accept", "application/json, text/plain, */*")
 
     // ============================== Catalogue ==============================
@@ -77,10 +90,35 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         )
     }
 
+    // Logged-in users get followed uploaders here; without login, keep the public latest feed.
     override fun latestUpdatesRequest(page: Int): Request =
-        GET(listUrl(page, "date", ""), headers)
+        if (hasCredentials()) subscribedVideosRequest(page) else GET(listUrl(page, "date", ""), headers)
 
-    override fun latestUpdatesParse(response: Response): AnimesPage = parseList(response)
+    override fun latestUpdatesParse(response: Response): AnimesPage {
+        if (response.request.url.queryParameter("subscribed") != "true") {
+            return parseList(response)
+        }
+        if (response.isSuccessful) return parseList(response)
+
+        val errorBody = response.bodyString()
+        val authRejected = response.code == 401 ||
+            (response.code == 403 && errorBody.trimStart().startsWith("{"))
+        if (!authRejected) {
+            throw Exception("Iwara 订阅更新加载失败（HTTP ${response.code}）：${apiErrorMessage(errorBody, response.code)}")
+        }
+
+        // 访问令牌可能过期；刷新后重试一次，和网页端一致。
+        invalidateAccessToken()
+        val page = (response.request.url.queryParameter("page")?.toIntOrNull() ?: 0) + 1
+        val retry = subscribedVideosRequest(page)
+        client.newCall(retry).execute().use { retryResponse ->
+            if (retryResponse.isSuccessful) return parseList(retryResponse)
+            throw Exception(
+                "Iwara 订阅更新加载失败（HTTP ${retryResponse.code}）：" +
+                    apiErrorMessage(retryResponse.bodyString(), retryResponse.code),
+            )
+        }
+    }
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val sortIndex = (filters.find { it is SortFilter } as? SortFilter)?.state ?: 0
@@ -263,6 +301,148 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         val root = JSONObject(response.bodyString())
         val results = root.optJSONArray("results") ?: JSONArray()
         return results.toAnimesPage()
+    }
+
+    // ============================== Account ==============================
+
+    private fun hasCredentials(): Boolean =
+        loginEmail().isNotBlank() && loginPassword().isNotBlank()
+
+    private fun loginEmail(): String =
+        preferences.getString(KEY_LOGIN_EMAIL, "").orEmpty().trim()
+
+    private fun loginPassword(): String =
+        preferences.getString(KEY_LOGIN_PASSWORD, "").orEmpty()
+
+    private fun subscribedVideosRequest(page: Int): Request {
+        val url = listUrl(page, "date", "").toHttpUrl().newBuilder()
+            .addQueryParameter("rating", "all")
+            .addQueryParameter("subscribed", "true")
+            .build()
+        return GET(url.toString(), authHeaders(accessToken()))
+    }
+
+    private fun authHeaders(token: String): Headers = headers.newBuilder()
+        .set("Authorization", "Bearer $token")
+        .build()
+
+    /**
+     * Iwara's site exchanges the short-lived login token for an access token and refreshes that
+     * access token every 10 minutes. Same flow here, cached in memory so each feed page does not
+     * have to log in again.
+     */
+    private fun accessToken(): String {
+        val email = loginEmail()
+        val password = loginPassword()
+        if (email.isBlank() || password.isBlank()) {
+            throw Exception("请先在 Iwara 扩展设置填写登录邮箱和密码")
+        }
+
+        synchronized(authLock) {
+            val key = "$email\u0000$password"
+            if (authKey != key) {
+                authKey = key
+                authRefreshToken = null
+                authAccessToken = null
+                authAccessTokenExpiresAt = 0L
+            }
+
+            val now = System.currentTimeMillis()
+            authAccessToken?.takeIf { now < authAccessTokenExpiresAt }?.let { return it }
+
+            authRefreshToken?.takeIf { it.isNotBlank() }?.let { refreshToken ->
+                try {
+                    authAccessToken = exchangeAccessToken(refreshToken)
+                    authAccessTokenExpiresAt = now + ACCESS_TOKEN_TTL_MS
+                    return authAccessToken!!
+                } catch (e: IwaraHttpException) {
+                    if (!e.isCredentialRejected()) throw e
+                    authRefreshToken = null
+                }
+            }
+
+            authRefreshToken = login(email, password)
+            authAccessToken = exchangeAccessToken(authRefreshToken!!)
+            authAccessTokenExpiresAt = now + ACCESS_TOKEN_TTL_MS
+            return authAccessToken!!
+        }
+    }
+
+    private fun invalidateAccessToken() {
+        synchronized(authLock) {
+            authAccessToken = null
+            authAccessTokenExpiresAt = 0L
+        }
+    }
+
+    private fun login(email: String, password: String): String {
+        val body = JSONObject()
+            .put("email", email)
+            .put("password", password)
+            .toString()
+        return postAuth("$apiUrl/user/login", body).optString("token")
+            .takeIf { it.isNotBlank() }
+            ?: throw Exception("Iwara 登录失败：响应中没有 token")
+    }
+
+    private fun exchangeAccessToken(refreshToken: String): String {
+        return postAuth("$apiUrl/user/token", "", refreshToken).optString("accessToken")
+            .takeIf { it.isNotBlank() }
+            ?: throw Exception("Iwara 登录失败：响应中没有 accessToken")
+    }
+
+    private fun postAuth(url: String, body: String, bearer: String? = null): JSONObject {
+        val requestHeaders = headers.newBuilder()
+            .set("Content-Type", "application/json")
+            .apply { if (bearer != null) set("Authorization", "Bearer $bearer") }
+            .build()
+        val request = Request.Builder()
+            .url(url)
+            .headers(requestHeaders)
+            .post(body.toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(request).execute().use { response ->
+            val text = response.bodyString()
+            if (!response.isSuccessful) {
+                throw IwaraHttpException(
+                    response.code,
+                    text,
+                    "Iwara 登录失败（HTTP ${response.code}）：${apiErrorMessage(text, response.code)}",
+                )
+            }
+            return if (text.isBlank()) {
+                JSONObject()
+            } else {
+                try {
+                    JSONObject(text)
+                } catch (e: Exception) {
+                    throw Exception("Iwara 登录失败：服务器返回了无法解析的内容", e)
+                }
+            }
+        }
+    }
+
+    private fun apiErrorMessage(body: String, code: Int): String {
+        val message = runCatching { JSONObject(body).optString("message") }.getOrNull().orEmpty()
+        return when (message) {
+            "errors.invalidLogin" -> "邮箱或密码错误"
+            "errors.incorrectPassword" -> "密码错误"
+            "errors.invalidEmail" -> "邮箱无效"
+            "errors.tooManyRequests" -> "请求过于频繁，请稍后再试"
+            "errors.forbidden" -> "登录状态失效或没有权限"
+            "errors.unauthorized" -> "登录状态失效"
+            else -> message.ifBlank { "HTTP $code" }
+        }
+    }
+
+    private class IwaraHttpException(
+        val statusCode: Int,
+        val errorBody: String,
+        message: String,
+    ) : Exception(message) {
+        /** Cloudflare's HTML challenge is not an invalid token, so only JSON errors may retry. */
+        fun isCredentialRejected(): Boolean =
+            (statusCode == 401 || statusCode == 403) && errorBody.trimStart().startsWith("{")
     }
 
     /**
@@ -513,6 +693,21 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     // ============================== Preferences ==============================
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        screen.addEditTextPreference(
+            key = KEY_LOGIN_EMAIL,
+            default = "",
+            title = "Iwara 登录邮箱",
+            summary = "Iwara 网站的登录邮箱（不是 AniYomi 账号）。填好邮箱和密码并刷新「最近更新」后，会改为显示订阅作者的更新；留空仍显示全站最新",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+        )
+        screen.addEditTextPreference(
+            key = KEY_LOGIN_PASSWORD,
+            default = "",
+            title = "Iwara 密码",
+            summary = "只保存在本机扩展设置里，用来登录 Iwara 并读取订阅",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        )
+
         SwitchPreferenceCompat(screen.context).apply {
             key = KEY_HIDE_PRIVATE
             title = "隐藏私有视频"
@@ -609,6 +804,9 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         private const val PAGE_SIZE = 32
         private const val KEY_HIDE_PRIVATE = "hide_private"
         private const val KEY_POPULAR_TITLE_FILTERS = "popular_title_filters"
+        private const val KEY_LOGIN_EMAIL = "login_email"
+        private const val KEY_LOGIN_PASSWORD = "login_password"
+        private const val ACCESS_TOKEN_TTL_MS = 8 * 60 * 1000L
         private const val USER_LIMIT = 10
         private const val MAX_AUTHOR_PROBES = 6
         private const val X_VERSION_SALT = "mSvL05GfEmeEmsEYfGCnVpEjYgTJraJN"
