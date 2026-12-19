@@ -174,11 +174,11 @@ class WallpaperEngine(
     // ============================== 详情 ==============================
 
     override fun animeDetailsRequest(anime: SAnime): Request =
-        GET("$baseUrl/sharedfiles/filedetails/?id=${idOf(anime.url)}", headers)
+        detailsRequest(idOf(anime.url))
 
     override fun animeDetailsParse(response: Response): SAnime {
         val id = idOf(response.request.url.toString())
-        val data = fetchDetails(id)
+        val data = parseDetails(response)
         val tags = tagsOf(data)
         return SAnime.create().apply {
             url = "$baseUrl/sharedfiles/filedetails/?id=$id"
@@ -191,25 +191,30 @@ class WallpaperEngine(
         }
     }
 
-    private fun fetchDetails(id: String): JSONObject {
+    /**
+     * Aniyomi 的社区页面很容易被匿名请求限流（429）。详情改走 ISteamRemoteStorage 接口，
+     * 它本身已经返回标题、预览、标签、简介和统计；占位剧集由 getEpisodeList 直接给出。
+     */
+    private fun detailsRequest(id: String): Request {
         val form = FormBody.Builder()
             .add("itemcount", "1")
             .add("publishedfileids[0]", id)
             .build()
-        val request = Request.Builder()
-            .url(API_URL)
+        return Request.Builder()
+            .url("$API_URL&id=$id")
             .post(form)
             .headers(headers)
             .build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw Exception("小红车工坊：Steam 接口 ${response.code}")
-            val root = JSONObject(response.body.string())
-            val arr = root.optJSONObject("response")?.optJSONArray("publishedfiledetails")
-                ?: throw Exception("小红车工坊：Steam 没有返回数据")
-            val obj = arr.optJSONObject(0) ?: throw Exception("小红车工坊：这个作品不存在")
-            if (obj.optInt("result", 1) != 1) throw Exception("小红车工坊：作品已下架或不可见")
-            return obj
-        }
+    }
+
+    private fun parseDetails(response: Response): JSONObject {
+        if (!response.isSuccessful) throw Exception("小红车工坊：Steam 接口 ${response.code}")
+        val root = JSONObject(response.body.string())
+        val arr = root.optJSONObject("response")?.optJSONArray("publishedfiledetails")
+            ?: throw Exception("小红车工坊：Steam 没有返回数据")
+        val obj = arr.optJSONObject(0) ?: throw Exception("小红车工坊：这个作品不存在")
+        if (obj.optInt("result", 1) != 1) throw Exception("小红车工坊：作品已下架或不可见")
+        return obj
     }
 
     private fun tagsOf(data: JSONObject): List<String> {
@@ -245,18 +250,27 @@ class WallpaperEngine(
 
     // ============================== 播放（不提供） ==============================
 
+    /** 不需要请求网络；固定给一个占位，详情页才不会显示 0 个剧集。 */
+    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> =
+        placeholderEpisodes(idOf(anime.url))
+
     override fun episodeListRequest(anime: SAnime): Request =
-        GET("$baseUrl/sharedfiles/filedetails/?id=${idOf(anime.url)}", headers)
+        detailsRequest(idOf(anime.url))
 
     override fun episodeListParse(response: Response): List<SEpisode> =
+        placeholderEpisodes(idOf(response.request.url.toString()))
+
+    private fun placeholderEpisodes(id: String): List<SEpisode> =
         listOf(
             SEpisode.create().apply {
-                url = response.request.url.toString()
+                url = "$baseUrl/sharedfiles/filedetails/?id=$id"
                 name = "仅浏览 · 请在浏览器打开作品页"
                 episode_number = 1f
                 scanlator = "小红车工坊"
             },
         )
+
+    override suspend fun getSeasonList(anime: SAnime): List<SAnime> = emptyList()
 
     override fun seasonListRequest(anime: SAnime): Request =
         throw UnsupportedOperationException("小红车工坊：没有分季")
