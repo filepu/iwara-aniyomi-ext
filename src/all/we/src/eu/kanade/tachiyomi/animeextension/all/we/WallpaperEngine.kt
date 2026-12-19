@@ -39,6 +39,12 @@ class WallpaperEngine(
 
     // ============================== 列表 ==============================
 
+    /** 「在浏览器打开 / WebView」必须进 Steam 作品页，不能进详情用的 WebAPI 地址。 */
+    override fun getAnimeUrl(anime: SAnime): String =
+        "$baseUrl/sharedfiles/filedetails/?id=${idOf(anime.url)}"
+
+    override fun getEpisodeUrl(episode: SEpisode): String = episode.url
+
     override fun popularAnimeRequest(page: Int): Request =
         GET(browseUrl(page, SORT_TREND), headers)
 
