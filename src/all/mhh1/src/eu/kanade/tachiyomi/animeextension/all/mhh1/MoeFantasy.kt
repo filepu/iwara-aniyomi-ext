@@ -1,19 +1,13 @@
 package eu.kanade.tachiyomi.animeextension.all.mhh1
 
-import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
-import android.content.ContextWrapper
 import android.os.Handler
 import android.os.Looper
 import android.text.Html
 import android.util.Base64
-import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
@@ -39,7 +33,6 @@ import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
-import org.json.JSONTokener
 import org.jsoup.Jsoup
 import java.net.URI
 import java.net.URLDecoder
@@ -47,10 +40,6 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * mhh1.com (萌幻之乡) — a WordPress resource board (新番 / 游戏 / 漫画 / 图集 / 音乐 …).
@@ -86,18 +75,27 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
     private var signStatusPreference: Preference? = null
 
-    /** 设置页的 Activity 上下文，手动签到时用它挂一个不可见的 WebView。 */
-    private var hostContext: Context? = null
-
-    /** 不使用 CookieJar，改用 CookieManager 的原始 Cookie 字符串，避免单个 Cookie 解析失败被丢掉。 */
+    /** 手填 Cookie 和 CookieManager 的整段 Cookie 直接作为请求头发送，避免被 CookieJar 覆盖。 */
     private val rawClient by lazy {
         client.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
     }
 
     private fun apiHeaders(): Headers {
         val builder = headers.newBuilder()
-        cookiePref.takeIf { it.isNotBlank() }?.let { builder.set("Cookie", it) }
+        manualCookie().takeIf { it.isNotBlank() }?.let { builder.set("Cookie", it) }
         return builder.build()
+    }
+
+    /** 手填 Cookie 可能带 `Cookie:` 前缀或换行，清理后再放进请求头。 */
+    private fun manualCookie(): String {
+        val raw = cookiePref.trim()
+        if (raw.isEmpty()) return ""
+        val noPrefix = if (raw.startsWith("cookie:", ignoreCase = true)) {
+            raw.substringAfter(':').trim()
+        } else {
+            raw
+        }
+        return noPrefix.replace(Regex("[\\r\\n]+"), " ").trim()
     }
 
     /** 被 sign 拦截时返回的是 HTML，而不是 JSON。 */
@@ -108,7 +106,6 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        hostContext = screen.context
         screen.addEditTextPreference(
             key = PREF_COOKIE,
             default = "",
@@ -167,7 +164,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
      * 先请求 requestUrl 拿到本次会话的 `_nonce`，再请求签到 action。
      * 站点旧版把 `_nonce=` 直接写在 HTML 里，现在没有了，所以旧写法会静默失败。
      */
-    private fun performSign(useWebView: Boolean = false): SignResult {
+    private fun performSign(): SignResult {
         val debug = StringBuilder()
         val userAgent = webViewUserAgent()
         if (userAgent != USER_AGENT) {
@@ -200,20 +197,22 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         val stateResponse = requestUrl.takeIf { it.startsWith("http") }
             ?.let { runCatching { requestWithCookieInfo(it, userAgent) }.getOrNull() }
         val state = stateResponse?.let { runCatching { JSONObject(it.body) }.getOrNull() }
-        val loggedIn = state?.optJSONObject("user")?.optBoolean("isLoggedIn")
+        val user = state?.optJSONObject("user")
+        val userId = user?.optLong("id", 0L) ?: 0L
+        // 站点只给未登录用户返回 user.isLoggedIn=false；已登录用户这个字段是缺失的，靠 id>0 判断。
+        val loggedIn = user?.optBoolean("isLoggedIn", userId > 0)
         val nonce = state?.optString("_nonce").orEmpty()
         debug.append("requestUrl：HTTP ").append(stateResponse?.code ?: "-")
             .append("，地址 ").append(shortUrl(stateResponse?.url.orEmpty()))
+            .append("，userId=").append(userId)
             .append("，isLoggedIn=").append(loggedIn)
             .append("，_nonce=").append(if (nonce.isNotBlank()) "有" else "无")
             .append("\n")
         debug.append("Cookie：").append(cookieExpiryText()).append("\n")
-        if (loggedIn == false) {
-            // HTTP 请求无论如何站点都不认登录态时，用内置 WebView 的浏览器环境再试一次。
-            if (useWebView && requestUrl.startsWith("http") && endpoint != null) {
-                val webResult = runCatching { signViaWebView(requestUrl, endpoint, debug) }.getOrNull()
-                if (webResult != null) return webResult
-            }
+        if (state == null) {
+            return SignResult(false, "登录状态接口返回异常", debug.toString())
+        }
+        if (loggedIn != true) {
             return SignResult(false, "未检测到登录状态（WebView 登录可能已过期，或 Cookie 没带上）", debug.toString())
         }
 
@@ -235,9 +234,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
     /** 直接把 CookieManager 里的整段 Cookie 作为请求头发出，绕开 OkHttp 对单个 Cookie 的解析。 */
     private fun requestWithCookieInfo(url: String, userAgent: String = USER_AGENT): HttpText {
-        val cookie = if (cookiePref.isNotBlank()) {
-            cookiePref
-        } else {
+        val cookie = manualCookie().ifBlank {
             runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull().orEmpty()
         }
         val requestHeaders = apiHeaders().newBuilder()
@@ -258,163 +255,6 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         } else {
             "$url&_nonce=$nonce"
         }
-
-    /**
-     * 用内置 WebView 的真实浏览器环境请求站点：共享 CookieManager，但 UA、Sec-Fetch 等请求头
-     * 和站点自己的 JS 都正常。HTTP 请求被站点判定未登录时，用它再验证/签到一次。
-     *
-     * WebView 用 robots.txt（几百字节、同源）作为页面，避免首页图片/脚本拖慢加载；结果写进
-     * window 变量，再由主线程轮询，避免依赖某些机型不触发的 shouldOverrideUrlLoading。
-     */
-    private fun signViaWebView(requestUrl: String, endpoint: String, debug: StringBuilder): SignResult {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            debug.append("WebView 请求：不能从主线程启动\n")
-            return SignResult(false, "无法启动 WebView（主线程）", debug.toString())
-        }
-        val context = appContext()
-        if (context == null) {
-            debug.append("WebView 请求：拿不到 Context\n")
-            return SignResult(false, "拿不到 Context", debug.toString())
-        }
-        val activity = currentActivity()
-        val script = buildString {
-            append("(function(){")
-            append("window.__dshSignResult='';")
-            append("function finish(o){window.__dshSignResult=JSON.stringify(o);}")
-            append("fetch(").append(JSONObject.quote(requestUrl))
-            append(",{credentials:'same-origin',referrer:'").append(baseUrl).append("/'})")
-            append(".then(function(r){return r.json();})")
-            append(".then(function(state){")
-            append("if(!state||!state.user||!state.user.isLoggedIn){finish({stage:'state',state:state});return;}")
-            append("var nonce=(state&&state._nonce)||'';")
-            append("var url=").append(JSONObject.quote(endpoint)).append(";")
-            append("url+=(url.indexOf('?')>=0?'&':'?')+'_nonce='+encodeURIComponent(nonce);")
-            append("return fetch(url,{credentials:'same-origin',referrer:'").append(baseUrl).append("/'}).then(function(r){")
-            append("return r.text().then(function(t){finish({stage:'sign',code:r.status,body:t});});")
-            append("});")
-            append("})")
-            append(".catch(function(e){finish({stage:'error',error:String(e)});});")
-            append("})();")
-        }
-        val mainHandler = Handler(Looper.getMainLooper())
-        val latch = CountDownLatch(1)
-        val outcome = AtomicReference<JSONObject?>()
-        val webViewRef = AtomicReference<WebView?>()
-        val pageLoaded = AtomicBoolean(false)
-        val closed = AtomicBoolean(false)
-        val startError = AtomicReference<String?>()
-        val deadline = System.currentTimeMillis() + 30_000
-        mainHandler.post {
-            try {
-                val webView = WebView(activity ?: context)
-                webViewRef.set(webView)
-                webView.settings.javaScriptEnabled = true
-                webView.settings.domStorageEnabled = true
-                webView.settings.blockNetworkImage = true
-                CookieManager.getInstance().setAcceptCookie(true)
-                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
-                webView.isClickable = false
-                webView.isFocusable = false
-                webView.webViewClient = object : WebViewClient() {
-                    override fun onPageFinished(view: WebView?, url: String?) {
-                        if (!pageLoaded.compareAndSet(false, true)) return
-                        val currentView = view ?: return
-                        currentView.evaluateJavascript(script, null)
-                        lateinit var poll: Runnable
-                        poll = Runnable {
-                            if (closed.get() || outcome.get() != null) return@Runnable
-                            if (System.currentTimeMillis() >= deadline) return@Runnable
-                            runCatching {
-                                currentView.evaluateJavascript("window.__dshSignResult||''") { raw ->
-                                    val text = decodeJavascriptString(raw)
-                                    if (text.isNotBlank()) {
-                                        runCatching { JSONObject(text) }.getOrNull()?.let {
-                                            outcome.set(it)
-                                            latch.countDown()
-                                        }
-                                    } else if (System.currentTimeMillis() < deadline) {
-                                        mainHandler.postDelayed(poll, 300)
-                                    }
-                                }
-                            }
-                        }
-                        mainHandler.postDelayed(poll, 300)
-                    }
-                }
-                if (activity != null) {
-                    runCatching {
-                        val content = activity.findViewById<ViewGroup>(android.R.id.content)
-                        content.addView(webView, FrameLayout.LayoutParams(1, 1))
-                        webView.alpha = 0f
-                    }
-                }
-                webView.loadUrl("$baseUrl/robots.txt")
-            } catch (t: Throwable) {
-                startError.set(t.javaClass.simpleName + ": " + t.message)
-                latch.countDown()
-            }
-        }
-        val finished = latch.await(30, TimeUnit.SECONDS)
-        mainHandler.post {
-            closed.set(true)
-            webViewRef.get()?.let { webView ->
-                (webView.parent as? ViewGroup)?.removeView(webView)
-                webView.destroy()
-            }
-        }
-        startError.get()?.let {
-            debug.append("WebView 启动失败：").append(it).append("\n")
-            return SignResult(false, "WebView 启动失败", debug.toString())
-        }
-        if (!finished) {
-            debug.append("WebView 请求超时（").append(if (pageLoaded.get()) "页面已加载，JS 未返回" else "页面未加载完")
-                .append("）\n")
-            return SignResult(false, "WebView 请求超时", debug.toString())
-        }
-        val result = outcome.get()
-        if (result == null) {
-            debug.append("WebView 没有返回结果\n")
-            return SignResult(false, "WebView 没有返回结果", debug.toString())
-        }
-        when (result.optString("stage")) {
-            "state" -> {
-                val state = result.optJSONObject("state")
-                val loggedIn = state?.optJSONObject("user")?.optBoolean("isLoggedIn")
-                val nonce = state?.optString("_nonce").orEmpty()
-                debug.append("WebView 请求：isLoggedIn=").append(loggedIn)
-                    .append("，_nonce=").append(if (nonce.isNotBlank()) "有" else "无")
-                    .append("\n")
-                return SignResult(false, "未检测到登录状态（WebView 里也未登录）", debug.toString())
-            }
-            "sign" -> {
-                val body = result.optString("body")
-                val httpCode = result.optInt("code", -1)
-                val json = runCatching { JSONObject(body) }.getOrNull()
-                if (json == null) {
-                    debug.append("WebView 签到：HTTP ").append(httpCode).append("，非 JSON\n")
-                    return SignResult(false, "签到接口返回了非 JSON（签到地址可能已过期）", debug.toString())
-                }
-                val msg = json.optString("msg")
-                val code = json.optInt("code", -1)
-                val success = code == 0 ||
-                    msg.contains("已签到") || msg.contains("已簽到") || msg.contains("已经签到")
-                debug.append("WebView 签到：HTTP ").append(httpCode)
-                    .append("，code=").append(code)
-                    .append("，msg=").append(msg.ifBlank { "(空)" }).append("\n")
-                return SignResult(
-                    success,
-                    msg.ifBlank { if (success) "签到成功" else "服务器返回 code=$code" },
-                    debug.toString(),
-                )
-            }
-            "error" -> {
-                debug.append("WebView 请求失败：").append(result.optString("error")).append("\n")
-                return SignResult(false, "WebView 请求失败", debug.toString())
-            }
-            else -> debug.append("WebView 返回了未知结果\n")
-        }
-        return SignResult(false, "WebView 没有返回结果", debug.toString())
-    }
 
     /**
      * 解出页面里的站点配置；base64 前后各有随机垃圾字符，点号是站点把 t 替换后的结果。
@@ -444,7 +284,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         if (!autoSignPref || !hasLoginCookie()) return
         val today = System.currentTimeMillis() / DAY_MS
         if (lastSignPref == today) return
-        val result = runCatching { performSign(useWebView = false) }.getOrNull()
+        val result = runCatching { performSign() }.getOrNull()
         if (result?.success == true) {
             lastSignPref = today
             recordSignStatus("成功：${result.message}", buildSignDetail(result))
@@ -456,7 +296,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
     /** 手动 Cookie 或 Aniyomi WebView 登录后的 WordPress 登录 Cookie。 */
     private fun hasLoginCookie(): Boolean {
-        if (cookiePref.isNotBlank()) return true
+        if (manualCookie().isNotBlank()) return true
         val cookies = runCatching {
             CookieManager.getInstance().getCookie("$baseUrl/")
         }.getOrNull().orEmpty()
@@ -466,7 +306,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
     private fun signNow() {
         toast("正在签到…")
         Thread {
-            val result = runCatching { performSign(useWebView = true) }.getOrNull()
+            val result = runCatching { performSign() }.getOrNull()
             val short = result?.let {
                 (if (it.success) "成功：" else "失败：") + it.message
             } ?: "失败：网络异常"
@@ -529,9 +369,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
 
     /** 登录 Cookie 的过期时间；只显示有效期，不显示 Cookie 内容。 */
     private fun cookieExpiryText(): String {
-        val raw = if (cookiePref.isNotBlank()) {
-            cookiePref
-        } else {
+        val raw = manualCookie().ifBlank {
             runCatching { CookieManager.getInstance().getCookie("$baseUrl/") }.getOrNull().orEmpty()
         }
         val value = raw.split(';')
@@ -558,23 +396,6 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
             .getMethod("currentApplication")
             .invoke(null) as? Context
     }.getOrNull()
-
-    private fun currentActivity(): Activity? {
-        var context = hostContext
-        while (context != null) {
-            if (context is Activity) return context
-            context = (context as? ContextWrapper)?.baseContext
-        }
-        return null
-    }
-
-    /** evaluateJavascript 返回的是 JS 值的 JSON 文本；这里取出其中的字符串。 */
-    private fun decodeJavascriptString(raw: String?): String {
-        if (raw.isNullOrBlank() || raw == "null") return ""
-        return runCatching {
-            JSONTokener(raw).nextValue() as? String
-        }.getOrNull().orEmpty()
-    }
 
     /** Aniyomi 内置 WebView 的默认 UA；站点如果校验登录会话的 UA，就必须用它。 */
     private fun webViewUserAgent(): String {
