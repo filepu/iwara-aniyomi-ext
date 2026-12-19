@@ -17,6 +17,23 @@
     ]
   },
   {
+    "name": "Aniyomi: Bilibili",
+    "pkg": "eu.kanade.tachiyomi.animeextension.all.bilibili",
+    "apk": "aniyomi-all.bilibili-v16.1.apk",
+    "lang": "all",
+    "code": 1,
+    "version": "16.1",
+    "nsfw": 0,
+    "sources": [
+      {
+        "name": "哔哩哔哩",
+        "lang": "zh",
+        "id": "1245813263783290198",
+        "baseUrl": "https://www.bilibili.com"
+      }
+    ]
+  },
+  {
     "name": "Aniyomi: Civitai",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.civitai",
     "apk": "aniyomi-all.civitai-v16.3.apk",
