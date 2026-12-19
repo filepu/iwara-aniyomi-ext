@@ -137,11 +137,18 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
                 // tags, so an author name would always answer with an empty list.
                 return GET(userSearchUrl(page, query), apiHeaders())
             }
+            // Spaces split the query into independent searches. Merge their keyword indexes
+            // (plus each term's exact tag listing when it is a tag) instead of asking Iwara
+            // for a single phrase, which only returns videos containing every word.
+            val terms = splitSearchTerms(query)
+            if (terms.size > 1) {
+                return mergedSearchRequest(page, query, terms, sortIndex, target)
+            }
             // A tag typed into the search box should return the union of the keyword index and
             // the exact tag listing; neither one covers all matching videos on its own.
             val queryTag = normalizeTag(query)
             if (tagExists(queryTag)) {
-                return mergedSearchRequest(page, query, queryTag, sortIndex, target)
+                return mergedSearchRequest(page, query, terms, sortIndex, target)
             }
             return GET(
                 searchUrl(page, query, SEARCH_SORT_VALUES.getOrNull(sortIndex).orEmpty(), target),
@@ -216,6 +223,18 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     private fun normalizeTag(raw: String): String =
         raw.trim().lowercase(Locale.US).replace(Regex("\\s+"), "_")
 
+    /** Space-separated words become independent searches; keep their original order. */
+    private fun splitSearchTerms(query: String): List<String> {
+        val seen = HashSet<String>()
+        val terms = ArrayList<String>()
+        for (term in query.trim().split(Regex("[\\s\\u3000]+"))) {
+            if (term.isEmpty()) continue
+            if (seen.add(term.lowercase(Locale.US))) terms.add(term)
+            if (terms.size >= MAX_SEARCH_TERMS) break
+        }
+        return terms
+    }
+
     private fun tagSort(sortIndex: Int): String {
         val sort = SORT_VALUES.getOrNull(sortIndex) ?: SORT_VALUES[0]
         return if (sort == "relevance") "trending" else sort
@@ -245,19 +264,19 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     }
 
     /**
-     * A query that is also an exact tag is served by two independent indexes. Both can miss
-     * videos the other finds, so fetch page by page from both, keep one pending queue, drop
-     * every id already shown and hand AniYomi chunks of PAGE_SIZE unique videos.
+     * Space-separated terms (and the exact tag listing of a term that is a tag) are independent
+     * search streams. Each can miss videos the others find, so pull them page by page, keep one
+     * pending queue, drop every id already shown and hand AniYomi chunks of PAGE_SIZE videos.
      */
     private fun mergedSearchRequest(
         page: Int,
         query: String,
-        tag: String,
+        terms: List<String>,
         sortIndex: Int,
         target: Int,
     ): Request {
         val cleanQuery = query.trim()
-        val key = "$cleanQuery\u0000$tag\u0000$sortIndex\u0000$target"
+        val key = "$cleanQuery\u0000$sortIndex\u0000$target"
         synchronized(searchMergeLock) {
             val current = searchMergeState
             if (page <= 1 || current == null || current.key != key) {
@@ -266,46 +285,62 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
                     generation = searchMergeGeneration,
                     key = key,
                     query = cleanQuery,
-                    tag = tag,
                     sortIndex = sortIndex,
                     target = target,
+                    streams = buildSearchStreams(terms),
                 )
             }
             val state = searchMergeState!!
-            val fetchTag = when {
-                state.tagDone -> false
-                state.keywordDone -> true
-                else -> state.tagPage <= state.keywordPage
-            }
-            return if (fetchTag) {
-                mergedTagRequest(state, state.tagPage)
-            } else {
-                mergedKeywordRequest(state, state.keywordPage)
-            }
+            // With every stream finished, fetch a completed stream once more; parse ignores that
+            // answer and serves the items still buffered locally.
+            val stream = nextSearchStream(state.streams) ?: state.streams.first()
+            return GET(
+                withMergedMarkers(streamUrl(stream, state), state, stream.index),
+                apiHeaders(),
+            )
         }
     }
 
-    private fun mergedKeywordRequest(state: MergedSearchState, page: Int): Request {
-        val url = searchUrl(
-            page,
-            state.query,
-            SEARCH_SORT_VALUES.getOrNull(state.sortIndex).orEmpty(),
-            state.target,
-        )
-        return GET(withMergedMarkers(url, state), apiHeaders())
+    private fun buildSearchStreams(terms: List<String>): List<SearchStream> {
+        val streams = ArrayList<SearchStream>()
+        for (term in terms) {
+            val tag = normalizeTag(term)
+            if (tagExists(tag)) {
+                streams.add(SearchStream(index = streams.size, term = term, tag = tag))
+            }
+            streams.add(SearchStream(index = streams.size, term = term, tag = null))
+        }
+        return streams
     }
 
-    private fun mergedTagRequest(state: MergedSearchState, page: Int): Request =
-        GET(
-            withMergedMarkers(tagListUrl(page, tagSort(state.sortIndex), state.tag), state),
-            apiHeaders(),
+    private fun streamUrl(stream: SearchStream, state: MergedSearchState): String {
+        val tag = stream.tag
+        return if (tag != null) {
+            tagListUrl(stream.page, tagSort(state.sortIndex), tag)
+        } else {
+            searchUrl(
+                stream.page,
+                stream.term,
+                SEARCH_SORT_VALUES.getOrNull(state.sortIndex).orEmpty(),
+                state.target,
+            )
+        }
+    }
+
+    private fun nextSearchStream(streams: List<SearchStream>): SearchStream? =
+        streams.filterNot { it.done }.minWithOrNull(
+            compareBy<SearchStream> { it.page }.thenBy { it.index },
         )
 
-    private fun withMergedMarkers(url: String, state: MergedSearchState): String =
+    private fun withMergedMarkers(
+        url: String,
+        state: MergedSearchState,
+        streamIndex: Int,
+    ): String =
         url.toHttpUrl().newBuilder()
             .addQueryParameter(MARKER_MERGED, "1")
             .addQueryParameter(MARKER_QUERY, state.query)
-            .addQueryParameter(MARKER_TAG, state.tag)
+            .addQueryParameter(MARKER_STREAM, streamIndex.toString())
             .addQueryParameter(MARKER_SORT_INDEX, state.sortIndex.toString())
             .addQueryParameter(MARKER_GENERATION, state.generation.toString())
             .build()
@@ -321,11 +356,12 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
                 // A newer search replaced the state while this response was in flight.
                 return parseList(response)
             }
+            val streamIndex = url.queryParameter(MARKER_STREAM)?.toIntOrNull()
+            if (streamIndex == null || state.streams.getOrNull(streamIndex) == null) {
+                return parseList(response)
+            }
 
-            var keywordPage = state.keywordPage
-            var tagPage = state.tagPage
-            var keywordDone = state.keywordDone
-            var tagDone = state.tagDone
+            val streams = state.streams.map { it.copy() }
             val pending = ArrayDeque(state.pending)
             val added = LinkedHashSet<String>()
             val addPage: (AnimesPage) -> Unit = { page ->
@@ -336,40 +372,23 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
                 }
             }
 
-            if (url.queryParameter("tags") != null) {
-                if (!tagDone) {
-                    val page = parseList(response)
-                    addPage(page)
-                    tagPage++
-                    tagDone = !page.hasNextPage
-                }
-            } else if (!keywordDone) {
+            val answerStream = streams[streamIndex]
+            if (!answerStream.done) {
                 val page = parseList(response)
                 addPage(page)
-                keywordPage++
-                keywordDone = !page.hasNextPage
+                answerStream.page++
+                answerStream.done = !page.hasNextPage
             }
 
             // Pull more pages until at least one item is left after the next chunk, so the
             // hasNext flag we report is backed by an item that is already buffered.
             var guard = 0
-            while (pending.size <= PAGE_SIZE && (!keywordDone || !tagDone) && guard < MAX_MERGE_PULLS) {
-                val fetchTag = when {
-                    keywordDone -> true
-                    tagDone -> false
-                    else -> tagPage <= keywordPage
-                }
-                if (fetchTag) {
-                    val page = fetchTagPage(tagPage, state)
-                    addPage(page)
-                    tagPage++
-                    tagDone = !page.hasNextPage
-                } else {
-                    val page = fetchKeywordPage(keywordPage, state)
-                    addPage(page)
-                    keywordPage++
-                    keywordDone = !page.hasNextPage
-                }
+            while (pending.size <= PAGE_SIZE && guard < MAX_MERGE_PULLS) {
+                val stream = nextSearchStream(streams) ?: break
+                val page = fetchAnimesPage(streamUrl(stream, state))
+                addPage(page)
+                stream.page++
+                stream.done = !page.hasNextPage
                 guard++
             }
 
@@ -377,31 +396,15 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
             while (result.size < PAGE_SIZE && pending.isNotEmpty()) {
                 result.add(pending.removeFirst())
             }
-            val hasNext = pending.isNotEmpty() || !keywordDone || !tagDone
+            val hasNext = pending.isNotEmpty() || streams.any { !it.done }
 
-            state.keywordPage = keywordPage
-            state.tagPage = tagPage
-            state.keywordDone = keywordDone
-            state.tagDone = tagDone
+            state.streams = streams
             state.seen.addAll(added)
             state.pending.clear()
             state.pending.addAll(pending)
             return AnimesPage(result, hasNext)
         }
     }
-
-    private fun fetchKeywordPage(page: Int, state: MergedSearchState): AnimesPage =
-        fetchAnimesPage(
-            searchUrl(
-                page,
-                state.query,
-                SEARCH_SORT_VALUES.getOrNull(state.sortIndex).orEmpty(),
-                state.target,
-            ),
-        )
-
-    private fun fetchTagPage(page: Int, state: MergedSearchState): AnimesPage =
-        fetchAnimesPage(tagListUrl(page, tagSort(state.sortIndex), state.tag))
 
     private fun fetchAnimesPage(url: String): AnimesPage {
         client.newCall(GET(url, apiHeaders())).execute().use { response ->
@@ -1077,17 +1080,21 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         val generation: Long,
         val key: String,
         val query: String,
-        val tag: String,
         val sortIndex: Int,
         val target: Int,
+        var streams: List<SearchStream>,
     ) {
-        var keywordPage = 1
-        var tagPage = 1
-        var keywordDone = false
-        var tagDone = false
         val seen = HashSet<String>()
         val pending = ArrayDeque<SAnime>()
     }
+
+    private data class SearchStream(
+        val index: Int,
+        val term: String,
+        val tag: String?,
+        var page: Int = 1,
+        var done: Boolean = false,
+    )
 
     private fun sha1(input: String): String = MessageDigest.getInstance("SHA-1")
         .digest(input.toByteArray())
@@ -1103,6 +1110,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         private const val ACCESS_TOKEN_TTL_MS = 8 * 60 * 1000L
         private const val USER_LIMIT = 10
         private const val MAX_AUTHOR_PROBES = 6
+        private const val MAX_SEARCH_TERMS = 8
         private const val X_VERSION_SALT = "mSvL05GfEmeEmsEYfGCnVpEjYgTJraJN"
 
         // Markers carried on our own requests so the parse step knows which index answered.
@@ -1110,7 +1118,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         private const val MARKER_PAGE = "__page"
         private const val MARKER_MERGED = "__merged"
         private const val MARKER_QUERY = "__query"
-        private const val MARKER_TAG = "__tag"
+        private const val MARKER_STREAM = "__stream"
         private const val MARKER_SORT_INDEX = "__sort_index"
         private const val MARKER_GENERATION = "__gen"
         private const val MAX_MERGE_PULLS = 100
