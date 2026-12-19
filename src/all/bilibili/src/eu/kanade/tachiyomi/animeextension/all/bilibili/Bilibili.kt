@@ -61,6 +61,7 @@ class Bilibili(
     override val id: Long,
 ) : AniSource(), ConfigurableAnimeSource {
 
+    override val name = "哔哩哔哩"
     override val baseUrl = "https://www.bilibili.com"
     override val supportsLatest = true
 
