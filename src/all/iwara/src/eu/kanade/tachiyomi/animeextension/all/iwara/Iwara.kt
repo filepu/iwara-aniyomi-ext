@@ -58,6 +58,9 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     // The user index is queried on every search page; the answer only changes when the query does.
     private val userSearchCache = ConcurrentHashMap<String, String>()
 
+    // Exact tag names rarely appear or disappear, so remember the lookup for the session.
+    private val tagLookupCache = ConcurrentHashMap<String, Boolean>()
+
     // api.iwara.tv sits behind a Cloudflare managed challenge, which answers
     // non-browser TLS fingerprints with the "Just a moment..." page. The
     // interceptor solves it once in a WebView and replays the cookie.
@@ -118,11 +121,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         val tag = normalizeTag((filters.find { it is TagFilter } as? TagFilter)?.state.orEmpty())
         if (tag.isNotEmpty()) {
             // Exact tag listing: the website uses /videos?tags=<id>, not the keyword index.
-            val sort = SORT_VALUES.getOrNull(sortIndex) ?: SORT_VALUES[0]
-            return GET(
-                tagListUrl(page, if (sort == "relevance") "trending" else sort, tag),
-                apiHeaders(),
-            )
+            return GET(tagListUrl(page, tagSort(sortIndex), tag), apiHeaders())
         }
         // Text search lives on a different endpoint; "/videos?query=" silently ignores the
         // query and answers with the default catalogue, so it must never be used for search.
@@ -132,6 +131,12 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
                 // Only the user index knows uploader names; the video index matches titles and
                 // tags, so an author name would always answer with an empty list.
                 return GET(userSearchUrl(page, query), apiHeaders())
+            }
+            // A tag typed into the search box gets the website's exact tag listing; the keyword
+            // index also matches titles and returns a different, mixed set.
+            val queryTag = normalizeTag(query)
+            if (tagExists(queryTag)) {
+                return GET(tagListUrl(page, tagSort(sortIndex), queryTag), apiHeaders())
             }
             return GET(
                 searchUrl(page, query, SEARCH_SORT_VALUES.getOrNull(sortIndex).orEmpty(), target),
@@ -201,6 +206,34 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
 
     private fun normalizeTag(raw: String): String =
         raw.trim().lowercase(Locale.US).replace(Regex("\\s+"), "_")
+
+    private fun tagSort(sortIndex: Int): String {
+        val sort = SORT_VALUES.getOrNull(sortIndex) ?: SORT_VALUES[0]
+        return if (sort == "relevance") "trending" else sort
+    }
+
+    /** /videos?tags= answers 500 for unknown names, so probe the public tag endpoint first. */
+    private fun tagExists(tag: String): Boolean {
+        if (tag.isEmpty()) return false
+        tagLookupCache[tag]?.let { return it }
+        val url = "$apiUrl/tags".toHttpUrl().newBuilder()
+            .addPathSegment(tag)
+            .build()
+            .toString()
+        val exists = try {
+            client.newCall(GET(url, headers)).execute().use { response ->
+                when {
+                    response.isSuccessful -> true
+                    response.code == 404 -> false
+                    else -> return@use null
+                }
+            }
+        } catch (e: Exception) {
+            null
+        }
+        if (exists != null) tagLookupCache[tag] = exists
+        return exists == true
+    }
 
     private fun searchUrl(page: Int, query: String, sort: String, target: Int): String {
         val builder = "$apiUrl/search".toHttpUrl().newBuilder()
@@ -705,8 +738,8 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
         AnimeFilter.Header("搜索结果会用这里的排序；按名称搜索时 relevance 才有效"),
         SortFilter("Sort", SORT_LABELS),
-        AnimeFilter.Header("按标签搜索：填标签名后应用；填了会忽略搜索框关键词和作者目标"),
-        TagFilter("标签（留空则按关键词搜索）"),
+        AnimeFilter.Header("搜索框输入标签名会自动按该标签精确搜索；下面的标签留空即可"),
+        TagFilter("按标签搜索（留空用搜索框）"),
         AnimeFilter.Header("搜作者：输入作者名/用户名，直接列出该作者的投稿"),
         TargetFilter("搜索目标", TARGET_LABELS),
     )
