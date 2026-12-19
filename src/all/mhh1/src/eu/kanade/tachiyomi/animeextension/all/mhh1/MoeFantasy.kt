@@ -2,11 +2,16 @@ package eu.kanade.tachiyomi.animeextension.all.mhh1
 
 import android.app.AlertDialog
 import android.content.Context
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.text.Html
 import android.util.Base64
 import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
@@ -33,11 +38,15 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
+import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * mhh1.com (萌幻之乡) — a WordPress resource board (新番 / 游戏 / 漫画 / 图集 / 音乐 …).
@@ -150,56 +159,61 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
      * 先请求 requestUrl 拿到本次会话的 `_nonce`，再请求签到 action。
      * 站点旧版把 `_nonce=` 直接写在 HTML 里，现在没有了，所以旧写法会静默失败。
      */
-    private fun performSign(): SignResult {
+    private fun performSign(useWebView: Boolean = false): SignResult {
         val debug = StringBuilder()
-        val home = runCatching { requestWithCookieInfo("$baseUrl/") }.getOrNull()
+        val userAgent = webViewUserAgent()
+        if (userAgent != USER_AGENT) {
+            debug.append("UA：使用 WebView 默认 UA\n")
+        }
+        val home = runCatching { requestWithCookieInfo("$baseUrl/", userAgent) }.getOrNull()
             ?: return SignResult(false, "首页请求失败", debug.toString())
         val homeTitle = Jsoup.parse(home.body).title().ifBlank { "(无标题)" }
-        debug.append("首页：HTTP ").append(home.code).append("，标题「").append(homeTitle).append("」\n")
+        debug.append("首页：HTTP ").append(home.code)
+            .append("，地址 ").append(shortUrl(home.url))
+            .append("，标题「").append(homeTitle).append("」\n")
         val config = parseSiteConfig(home.body)
             ?: return SignResult(false, "页面里没找到站点配置（可能被浏览器验证页拦住了）", debug.toString())
 
-        val requestUrl = config.optString("requestUrl")
+        val requestUrl = normalizeSiteUrl(config.optString("requestUrl"))
+        val rawFetchUrl = config.optString("fetchUrl")
         val signId = config.optJSONObject("customPointSignDaily")?.optString("id")
             ?.takeIf { it.isNotBlank() }
         debug.append("配置：requestUrl=").append(if (requestUrl.startsWith("http")) "有" else "无")
             .append("，签到入口=").append(if (signId != null) "有" else "无")
-            .append("，fetchUrl=").append(if (config.optString("fetchUrl").startsWith("http")) "有" else "无")
+            .append("，fetchUrl=").append(if (rawFetchUrl.startsWith("http")) "有" else "无")
             .append("\n")
+        val fetchUrl = normalizeSiteUrl(rawFetchUrl)
+            .takeIf { it.startsWith("http") }
+            ?: "$baseUrl/wp-admin/admin-ajax.php"
+        val custom = normalizeSiteUrl(signUrlPref)
+            .takeIf { it.startsWith("http") }
+        val endpoint = custom ?: signId?.let { "$fetchUrl?action=$it&type=goSign" }
+
         val stateResponse = requestUrl.takeIf { it.startsWith("http") }
-            ?.let { runCatching { requestWithCookieInfo(it) }.getOrNull() }
+            ?.let { runCatching { requestWithCookieInfo(it, userAgent) }.getOrNull() }
         val state = stateResponse?.let { runCatching { JSONObject(it.body) }.getOrNull() }
         val loggedIn = state?.optJSONObject("user")?.optBoolean("isLoggedIn")
         val nonce = state?.optString("_nonce").orEmpty()
         debug.append("requestUrl：HTTP ").append(stateResponse?.code ?: "-")
+            .append("，地址 ").append(shortUrl(stateResponse?.url.orEmpty()))
             .append("，isLoggedIn=").append(loggedIn)
             .append("，_nonce=").append(if (nonce.isNotBlank()) "有" else "无")
             .append("\n")
         debug.append("Cookie：").append(cookieExpiryText()).append("\n")
         if (loggedIn == false) {
-            // 诊断：同样的地址换回原来的 CookieJar，判断是 Cookie 没解析/没带，还是站点不认。
-            if (requestUrl.startsWith("http")) {
-                val jarLoggedIn = runCatching {
-                    client.newCall(GET(requestUrl, apiHeaders())).execute().use { response ->
-                        JSONObject(response.body.string())
-                            .optJSONObject("user")?.optBoolean("isLoggedIn")
-                    }
-                }.getOrNull()
-                debug.append("CookieJar 请求：isLoggedIn=").append(jarLoggedIn).append("\n")
+            // HTTP 请求无论如何站点都不认登录态时，用内置 WebView 的浏览器环境再试一次。
+            if (useWebView && requestUrl.startsWith("http") && endpoint != null) {
+                val webResult = runCatching { signViaWebView(requestUrl, endpoint, debug) }.getOrNull()
+                if (webResult != null) return webResult
             }
             return SignResult(false, "未检测到登录状态（WebView 登录可能已过期，或 Cookie 没带上）", debug.toString())
         }
 
-        val custom = signUrlPref.trim().takeIf { it.startsWith("http") }
-        val fetchUrl = config.optString("fetchUrl")
-            .takeIf { it.startsWith("http") }
-            ?: "$baseUrl/wp-admin/admin-ajax.php"
-        val endpoint = custom
-            ?: signId?.let { "$fetchUrl?action=$it&type=goSign" }
+        val signEndpoint = endpoint
             ?: return SignResult(false, "站点没有返回签到入口（可能未登录，或站点已关闭签到）", debug.toString())
-        val url = nonce.takeIf { it.isNotBlank() }?.let { withNonce(endpoint, it) } ?: endpoint
+        val url = nonce.takeIf { it.isNotBlank() }?.let { withNonce(signEndpoint, it) } ?: signEndpoint
 
-        val body = runCatching { requestWithCookie(url) }.getOrNull()
+        val body = runCatching { requestWithCookie(url, userAgent) }.getOrNull()
             ?: return SignResult(false, "签到请求失败", debug.toString())
         val json = runCatching { JSONObject(body) }.getOrNull()
             ?: return SignResult(false, "签到接口返回了非 JSON（签到地址可能已过期）", debug.toString())
@@ -212,20 +226,22 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
     }
 
     /** 直接把 CookieManager 里的整段 Cookie 作为请求头发出，绕开 OkHttp 对单个 Cookie 的解析。 */
-    private fun requestWithCookieInfo(url: String): HttpText {
+    private fun requestWithCookieInfo(url: String, userAgent: String = USER_AGENT): HttpText {
         val cookie = if (cookiePref.isNotBlank()) {
             cookiePref
         } else {
             runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull().orEmpty()
         }
         val requestHeaders = apiHeaders().newBuilder()
+        requestHeaders.set("User-Agent", userAgent)
         if (cookie.isNotBlank()) requestHeaders.set("Cookie", cookie)
         return rawClient.newCall(GET(url, requestHeaders.build())).execute().use {
             HttpText(it.code, it.request.url.toString(), it.body.string())
         }
     }
 
-    private fun requestWithCookie(url: String): String = requestWithCookieInfo(url).body
+    private fun requestWithCookie(url: String, userAgent: String = USER_AGENT): String =
+        requestWithCookieInfo(url, userAgent).body
 
     private fun withNonce(url: String, nonce: String): String =
         if (url.contains("_nonce=")) {
@@ -233,6 +249,130 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         } else {
             "$url&_nonce=$nonce"
         }
+
+    /**
+     * 用内置 WebView 的真实浏览器环境请求站点：共享 CookieManager，但 UA、Sec-Fetch 等请求头
+     * 和站点自己的 JS 都正常。HTTP 请求被站点判定未登录时，用它再验证/签到一次。
+     */
+    private fun signViaWebView(requestUrl: String, endpoint: String, debug: StringBuilder): SignResult? {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            debug.append("WebView 请求：不能从主线程启动\n")
+            return null
+        }
+        val context = appContext()
+        if (context == null) {
+            debug.append("WebView 请求：拿不到 Context\n")
+            return null
+        }
+        val script = buildString {
+            append("(function(){")
+            append("var done=false;")
+            append("function finish(o){if(done)return;done=true;")
+            append("location.href='/__dsh_sign_result?d='+encodeURIComponent(JSON.stringify(o));}")
+            append("fetch(").append(JSONObject.quote(requestUrl)).append(",{credentials:'same-origin'})")
+            append(".then(function(r){return r.json();})")
+            append(".then(function(state){")
+            append("if(!state||!state.user||!state.user.isLoggedIn){finish({stage:'state',state:state});return;}")
+            append("var nonce=(state&&state._nonce)||'';")
+            append("var url=").append(JSONObject.quote(endpoint)).append(";")
+            append("url+=(url.indexOf('?')>=0?'&':'?')+'_nonce='+encodeURIComponent(nonce);")
+            append("return fetch(url,{credentials:'same-origin'}).then(function(r){")
+            append("return r.text().then(function(t){finish({stage:'sign',code:r.status,body:t});});")
+            append("});")
+            append("})")
+            append(".catch(function(e){finish({stage:'error',error:String(e)});});")
+            append("})();")
+        }
+        val latch = CountDownLatch(1)
+        val outcome = AtomicReference<JSONObject?>()
+        val webViewRef = AtomicReference<WebView?>()
+        Handler(Looper.getMainLooper()).post {
+            try {
+                val webView = WebView(context)
+                webViewRef.set(webView)
+                webView.settings.javaScriptEnabled = true
+                webView.settings.domStorageEnabled = true
+                webView.settings.blockNetworkImage = true
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+                var injected = false
+                webView.webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        if (injected) return
+                        injected = true
+                        view?.evaluateJavascript(script, null)
+                    }
+
+                    private fun capture(url: String?): Boolean {
+                        if (url.isNullOrBlank() || !url.contains("__dsh_sign_result")) return false
+                        val data = Uri.parse(url).getQueryParameter("d")
+                        if (data != null) {
+                            runCatching { JSONObject(data) }.getOrNull()?.let { outcome.set(it) }
+                        }
+                        latch.countDown()
+                        return true
+                    }
+
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean =
+                        capture(request?.url?.toString())
+
+                    @Suppress("DEPRECATION")
+                    override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean =
+                        capture(url)
+                }
+                webView.loadUrl("$baseUrl/")
+            } catch (t: Throwable) {
+                debug.append("WebView 启动失败：").append(t.javaClass.simpleName).append("\n")
+                latch.countDown()
+            }
+        }
+        val finished = latch.await(30, TimeUnit.SECONDS)
+        Handler(Looper.getMainLooper()).post { webViewRef.get()?.destroy() }
+        if (!finished) {
+            debug.append("WebView 请求超时\n")
+            return null
+        }
+        val result = outcome.get()
+        if (result == null) {
+            debug.append("WebView 没有返回结果\n")
+            return null
+        }
+        when (result.optString("stage")) {
+            "state" -> {
+                val state = result.optJSONObject("state")
+                val loggedIn = state?.optJSONObject("user")?.optBoolean("isLoggedIn")
+                val nonce = state?.optString("_nonce").orEmpty()
+                debug.append("WebView 请求：isLoggedIn=").append(loggedIn)
+                    .append("，_nonce=").append(if (nonce.isNotBlank()) "有" else "无")
+                    .append("\n")
+                return null
+            }
+            "sign" -> {
+                val body = result.optString("body")
+                val httpCode = result.optInt("code", -1)
+                val json = runCatching { JSONObject(body) }.getOrNull()
+                if (json == null) {
+                    debug.append("WebView 签到：HTTP ").append(httpCode).append("，非 JSON\n")
+                    return SignResult(false, "签到接口返回了非 JSON（签到地址可能已过期）", debug.toString())
+                }
+                val msg = json.optString("msg")
+                val code = json.optInt("code", -1)
+                val success = code == 0 ||
+                    msg.contains("已签到") || msg.contains("已簽到") || msg.contains("已经签到")
+                debug.append("WebView 签到：HTTP ").append(httpCode)
+                    .append("，code=").append(code)
+                    .append("，msg=").append(msg.ifBlank { "(空)" }).append("\n")
+                return SignResult(
+                    success,
+                    msg.ifBlank { if (success) "签到成功" else "服务器返回 code=$code" },
+                    debug.toString(),
+                )
+            }
+            "error" -> debug.append("WebView 请求失败：").append(result.optString("error")).append("\n")
+            else -> debug.append("WebView 返回了未知结果\n")
+        }
+        return null
+    }
 
     /**
      * 解出页面里的站点配置；base64 前后各有随机垃圾字符，点号是站点把 t 替换后的结果。
@@ -262,7 +402,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         if (!autoSignPref || !hasLoginCookie()) return
         val today = System.currentTimeMillis() / DAY_MS
         if (lastSignPref == today) return
-        val result = runCatching { performSign() }.getOrNull()
+        val result = runCatching { performSign(useWebView = false) }.getOrNull()
         if (result?.success == true) {
             lastSignPref = today
             recordSignStatus("成功：${result.message}", buildSignDetail(result))
@@ -284,7 +424,7 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
     private fun signNow() {
         toast("正在签到…")
         Thread {
-            val result = runCatching { performSign() }.getOrNull()
+            val result = runCatching { performSign(useWebView = true) }.getOrNull()
             val short = result?.let {
                 (if (it.success) "成功：" else "失败：") + it.message
             } ?: "失败：网络异常"
@@ -371,14 +511,39 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
         }
     }
 
+    private fun appContext(): Context? = runCatching {
+        Class.forName("android.app.ActivityThread")
+            .getMethod("currentApplication")
+            .invoke(null) as? Context
+    }.getOrNull()
+
+    /** Aniyomi 内置 WebView 的默认 UA；站点如果校验登录会话的 UA，就必须用它。 */
+    private fun webViewUserAgent(): String {
+        val context = appContext() ?: return USER_AGENT
+        return runCatching { WebSettings.getDefaultUserAgent(context) }.getOrDefault(USER_AGENT)
+    }
+
+    private fun normalizeSiteUrl(url: String): String {
+        val trimmed = url.trim()
+        return when {
+            trimmed.startsWith("https://mhh1.com") ->
+                "https://www.mhh1.com" + trimmed.removePrefix("https://mhh1.com")
+            trimmed.startsWith("http://mhh1.com") ->
+                "https://www.mhh1.com" + trimmed.removePrefix("http://mhh1.com")
+            else -> trimmed
+        }
+    }
+
+    private fun shortUrl(url: String): String {
+        if (url.isBlank()) return "-"
+        return runCatching {
+            val uri = URI(url)
+            (uri.host ?: "-") + (uri.path ?: "")
+        }.getOrDefault(url.take(60))
+    }
+
     private fun toast(message: String) {
-        val context = try {
-            Class.forName("android.app.ActivityThread")
-                .getMethod("currentApplication")
-                .invoke(null) as? Context
-        } catch (_: Throwable) {
-            null
-        } ?: return
+        val context = appContext() ?: return
         Handler(Looper.getMainLooper()).post {
             Toast.makeText(context, message, Toast.LENGTH_LONG).show()
         }
