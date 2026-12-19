@@ -50,9 +50,22 @@ class WallpaperEngine(
     override fun latestUpdatesParse(response: Response): AnimesPage = parseList(response)
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
-        val tag = TAG_VALUES.getOrNull((filters[0] as AnimeFilter.Select<*>).state).orEmpty()
-        val days = DAY_VALUES.getOrNull((filters[1] as AnimeFilter.Select<*>).state).orEmpty()
-        return GET(browseUrl(page, SORT_TREND, query, tag, days), headers)
+        val tag = TAG_VALUES.getOrNull((filters.getOrNull(0) as? AnimeFilter.Select<*>)?.state ?: 0)
+            .orEmpty()
+        val days = DAY_VALUES.getOrNull((filters.getOrNull(1) as? AnimeFilter.Select<*>)?.state ?: 0)
+            .orEmpty()
+        val age = AGE_VALUES.getOrNull((filters.getOrNull(2) as? AnimeFilter.Select<*>)?.state ?: 0)
+            .orEmpty()
+        return GET(
+            browseUrl(
+                page,
+                SORT_TREND,
+                query,
+                listOf(tag, age).filter { it.isNotBlank() },
+                days,
+            ),
+            headers,
+        )
     }
 
     override fun searchAnimeParse(response: Response): AnimesPage = parseList(response)
@@ -60,17 +73,20 @@ class WallpaperEngine(
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
         TagFilter(),
         PeriodFilter(),
+        AgeFilter(),
     )
 
     private class TagFilter : AnimeFilter.Select<String>("分类", TAG_NAMES)
 
     private class PeriodFilter : AnimeFilter.Select<String>("时间", DAY_NAMES)
 
+    private class AgeFilter : AnimeFilter.Select<String>("年龄分级", AGE_NAMES)
+
     private fun browseUrl(
         page: Int,
         sort: String,
         query: String? = null,
-        tag: String? = null,
+        tags: List<String> = emptyList(),
         days: String? = null,
     ): String {
         val sb = StringBuilder(baseUrl)
@@ -78,7 +94,9 @@ class WallpaperEngine(
         sb.append("&section=readytouseitems&browsesort=").append(sort)
         sb.append("&p=").append(page)
         if (!query.isNullOrBlank()) sb.append("&searchtext=").append(enc(query))
-        if (!tag.isNullOrBlank()) sb.append("&requiredtags%5B%5D=").append(enc(tag))
+        tags.filter { it.isNotBlank() }.forEach {
+            sb.append("&requiredtags%5B%5D=").append(enc(it))
+        }
         if (!days.isNullOrBlank()) sb.append("&days=").append(days)
         return sb.toString()
     }
@@ -230,7 +248,15 @@ class WallpaperEngine(
     override fun episodeListRequest(anime: SAnime): Request =
         GET("$baseUrl/sharedfiles/filedetails/?id=${idOf(anime.url)}", headers)
 
-    override fun episodeListParse(response: Response): List<SEpisode> = emptyList()
+    override fun episodeListParse(response: Response): List<SEpisode> =
+        listOf(
+            SEpisode.create().apply {
+                url = response.request.url.toString()
+                name = "仅浏览 · 请在浏览器打开作品页"
+                episode_number = 1f
+                scanlator = "小红车工坊"
+            },
+        )
 
     override fun seasonListRequest(anime: SAnime): Request =
         throw UnsupportedOperationException("小红车工坊：没有分季")
@@ -303,11 +329,15 @@ class WallpaperEngine(
         private const val SORT_RECENT = "mostrecent"
 
         private val TAG_NAMES = arrayOf(
-            "全部", "视频", "场景", "动漫", "4K", "1080p", "18+", "音乐", "自然", "赛博朋克", "像素", "网页", "应用",
+            "全部", "视频", "场景", "动漫", "4K", "1080p", "音乐", "自然", "赛博朋克", "像素", "网页", "应用",
         )
         private val TAG_VALUES = arrayOf(
-            "", "Video", "Scene", "Anime", "4K", "1080p", "Questionable", "Music", "Nature", "Cyberpunk", "Pixel", "Web", "Application",
+            "", "Video", "Scene", "Anime", "4K", "1080p", "Music", "Nature", "Cyberpunk", "Pixel", "Web", "Application",
         )
+        private val AGE_NAMES = arrayOf(
+            "全部", "Everyone（全年龄）", "Questionable（擦边）", "Mature（R-18）",
+        )
+        private val AGE_VALUES = arrayOf("", "Everyone", "Questionable", "Mature")
         private val DAY_NAMES = arrayOf("不限时间", "最近一周", "最近一月", "最近一年")
         private val DAY_VALUES = arrayOf("", "7", "30", "365")
     }
