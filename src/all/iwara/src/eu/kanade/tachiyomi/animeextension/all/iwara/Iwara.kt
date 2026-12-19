@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.all.iwara
 
+import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
@@ -66,7 +67,15 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     override fun popularAnimeRequest(page: Int): Request =
         GET(listUrl(page, "trending", ""), headers)
 
-    override fun popularAnimeParse(response: Response): AnimesPage = parseList(response)
+    override fun popularAnimeParse(response: Response): AnimesPage {
+        val page = parseList(response)
+        val filters = titleFilters()
+        if (filters.isEmpty()) return page
+        return AnimesPage(
+            page.animes.filterNot { anime -> filters.any { anime.title.contains(it, ignoreCase = true) } },
+            page.hasNextPage,
+        )
+    }
 
     override fun latestUpdatesRequest(page: Int): Request =
         GET(listUrl(page, "date", ""), headers)
@@ -511,6 +520,18 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
             setDefaultValue(false)
         }.also(screen::addPreference)
 
+        EditTextPreference(screen.context).apply {
+            key = KEY_POPULAR_TITLE_FILTERS
+            title = "热门标题过滤词"
+            summary = titleFilterSummary(preferences.getString(KEY_POPULAR_TITLE_FILTERS, "").orEmpty())
+            setDefaultValue("")
+            dialogMessage = "标题包含任意一个词时隐藏（不区分大小写）。多个词用逗号分隔；留空不过滤。仅对热门列表生效。"
+            setOnPreferenceChangeListener { preference, newValue ->
+                preference.summary = titleFilterSummary(newValue.toString())
+                true
+            }
+        }.also(screen::addPreference)
+
         SwitchPreferenceCompat(screen.context).apply {
             key = "show_preview"
             title = "显示 preview 低清预览流"
@@ -529,6 +550,24 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     }
 
     // ============================== Helpers ==============================
+
+    private fun titleFilters(): List<String> =
+        splitTitleFilters(preferences.getString(KEY_POPULAR_TITLE_FILTERS, "").orEmpty())
+
+    private fun titleFilterSummary(raw: String): String {
+        val count = splitTitleFilters(raw).size
+        return if (count == 0) {
+            "仅热门流生效；用逗号分隔多个词，留空不过滤"
+        } else {
+            "仅热门流生效；已设置 $count 个词"
+        }
+    }
+
+    private fun splitTitleFilters(raw: String): List<String> =
+        raw.split(',', '，', ';', '；', '\n', '\r')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase(Locale.US) }
 
     private fun JSONObject.optStringOrNull(key: String): String? =
         if (!has(key) || isNull(key)) null else optString(key).ifBlank { null }
@@ -569,6 +608,7 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     companion object {
         private const val PAGE_SIZE = 32
         private const val KEY_HIDE_PRIVATE = "hide_private"
+        private const val KEY_POPULAR_TITLE_FILTERS = "popular_title_filters"
         private const val USER_LIMIT = 10
         private const val MAX_AUTHOR_PROBES = 6
         private const val X_VERSION_SALT = "mSvL05GfEmeEmsEYfGCnVpEjYgTJraJN"
