@@ -29,7 +29,8 @@ class LocalImageServer(
     private val referer: String? = null,
     private val maxCacheEntries: Int = 32,
     private val transform: (ByteArray) -> ByteArray? = { it },
-) : NanoHTTPD(port) {
+    private val validateRemote: (String) -> Boolean = { true },
+) : NanoHTTPD("127.0.0.1", port) {
 
     private val tag by lazy { javaClass.simpleName }
 
@@ -82,7 +83,7 @@ class LocalImageServer(
             )
         }.getOrNull()
 
-        if (remote.isNullOrBlank() || !remote.startsWith("http")) {
+        if (remote.isNullOrBlank() || !remote.startsWith("http") || !validateRemote(remote)) {
             return newFixedLengthResponse(Status.BAD_REQUEST, MIME_PLAINTEXT, "bad image url")
         }
 
@@ -154,6 +155,7 @@ class ImageServerManager(
     private val preferredPort: Int = LocalImageServer.DEFAULT_PORT,
     private val transform: (ByteArray) -> ByteArray? = { it },
     private val maxCacheEntries: Int = 32,
+    private val validateRemote: (String) -> Boolean = { true },
 ) {
     private var server: LocalImageServer? = null
 
@@ -170,6 +172,7 @@ class ImageServerManager(
                     referer = referer,
                     maxCacheEntries = maxCacheEntries,
                     transform = transform,
+                    validateRemote = validateRemote,
                 )
                 started.startServer()
                 server = started

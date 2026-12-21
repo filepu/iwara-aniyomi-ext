@@ -80,6 +80,7 @@ class SouthPlus(
             preferredPort = COVER_PORT,
             maxCacheEntries = 4,
             transform = ::coverBytes,
+            validateRemote = { it.startsWith("$baseUrl/read.php?tid-") },
         )
     }
 
