@@ -180,7 +180,7 @@ class Pawchive(
         val creator = fetchCreator(ref)
         val service = serviceLabel(post.service.ifBlank { ref.service })
         val media = mediaItems(post)
-        val contentImages = contentImages(post.content)
+        val bodyImages = contentImages(post.content)
 
         val newAnime = if (fetchDetails) {
             val title = cleanTitle(post.title).ifBlank { "Pawchive #${post.id}" }
@@ -194,7 +194,7 @@ class Pawchive(
                 genre = tags.take(3).joinToString(", ").ifBlank { service }.ifBlank { null }
                 thumbnail_url = thumbnailUrl(post.file)
                     ?: post.attachments.firstNotNullOfOrNull { thumbnailUrl(it) }
-                    ?: contentImages.firstOrNull()
+                    ?: bodyImages.firstOrNull()
                 description = buildString {
                     if (!creator.isNullOrBlank()) append("作者：").append(creator).append('\n')
                     append("来源：").append(service.ifBlank { post.service })
@@ -269,7 +269,7 @@ class Pawchive(
                 isVideo(file) -> add(mediaUrl(file), file.name?.takeIf { it.isNotBlank() } ?: "视频 ${index + 1}")
             }
         }
-        contentImages.forEachIndexed { index, url ->
+        contentImages(post.content).forEachIndexed { index, url ->
             add(url, "内容图 ${index + 1}")
         }
 

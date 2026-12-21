@@ -209,7 +209,7 @@ class JiuShengKu(
             val id = ARCHIVE_ID_REGEX.find(href)?.groupValues?.get(1) ?: continue
             if (!seen.add(id)) continue
 
-            val title = item.selectFirst(".term-title a")?.text()?.trim()?.takeIf { it.isNotEmpty() }
+            val postTitle = item.selectFirst(".term-title a")?.text()?.trim()?.takeIf { it.isNotEmpty() }
                 ?: item.selectFirst(".abs-center")?.text()?.trim()
                     ?.replace(READ_COUNT_REGEX, "")
                     ?.trim()
@@ -223,7 +223,7 @@ class JiuShengKu(
             result.add(
                 SAnime.create().apply {
                     url = "/archives/$id"
-                    this.title = cleanTitle(title)
+                    this.title = cleanTitle(postTitle)
                     author = "玖生库"
                     genre = "热门"
                     thumbnail_url = absoluteUrl(thumbnail)
