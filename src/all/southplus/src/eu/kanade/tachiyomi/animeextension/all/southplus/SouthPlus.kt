@@ -36,6 +36,7 @@ import org.jsoup.nodes.Element
  *   在 WebView 打开南+ 并登录，再回来刷新即可。
  * - 站点会把登录会话和 User-Agent 绑定，所以请求必须使用与内置 WebView 相同的 UA。
  * - 顶部「热门 / 最近更新」只取免空资源区近一周的空关键词搜索结果，分别按回复数和最后回复排序。
+ *   站点搜索不支持直接搜父版块 13，所以先搜全站，再按免空资源区的子版块过滤结果。
  */
 @Source
 class SouthPlus(
@@ -73,17 +74,17 @@ class SouthPlus(
         .set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
-        AnimeFilter.Header("热门/最近更新 = 免空资源区近一周的空关键词搜索（回复/最后回复排序）；搜索页可自选板块、关键词和时间。"),
+        AnimeFilter.Header("热门/最近更新 = 免空资源区近一周的空关键词搜索（回复/最后回复排序）；搜索页选免空/网赚资源区时也会合并筛选其子版块。"),
         BoardFilter(),
         SortFilter(),
         TimeFilter(),
     )
 
     override suspend fun getPopularAnime(page: Int): AnimesPage =
-        searchPage(page, "", RESOURCE_BOARD, RESOURCE_TIME, "replies")
+        searchPage(page, "", 0, RESOURCE_TIME, "replies", RESOURCE_BOARD_IDS)
 
     override suspend fun getLatestUpdates(page: Int): AnimesPage =
-        searchPage(page, "", RESOURCE_BOARD, RESOURCE_TIME, "lastpost")
+        searchPage(page, "", 0, RESOURCE_TIME, "lastpost", RESOURCE_BOARD_IDS)
 
     override suspend fun getSearchAnime(
         page: Int,
@@ -97,7 +98,7 @@ class SouthPlus(
         val useSearch = keyword.isNotEmpty() || time != "all"
 
         if (useSearch) {
-            return searchPage(page, keyword, board, time, sort)
+            return searchPage(page, keyword, board, time, sort, boardFilter(board))
         }
 
         if (board == 0) {
@@ -115,15 +116,17 @@ class SouthPlus(
         board: Int,
         time: String,
         sort: String,
+        filterBoardIds: Set<Int>? = null,
     ): AnimesPage {
-        val key = "$keyword\u0000$board\u0000$time\u0000$sort"
+        val searchBoard = if (filterBoardIds == null) board else 0
+        val key = "$keyword\u0000$searchBoard\u0000$time\u0000$sort\u0000${filterBoardIds?.joinToString(",")}"
         val document = if (page <= 1) {
             val form = FormBody.Builder()
                 .add("step", "2")
                 .add("keyword", keyword)
                 .add("method", "OR")
                 .add("sch_area", "0")
-                .add("f_fid", if (board == 0) "all" else board.toString())
+                .add("f_fid", if (searchBoard == 0) "all" else searchBoard.toString())
                 .add("sch_time", time)
                 .add("orderway", sort)
                 .add("asc", "DESC")
@@ -143,7 +146,7 @@ class SouthPlus(
             }
             searchSessions[key] = it
         }
-        return AnimesPage(parseThreadRows(document), page < pagination.maxPage)
+        return AnimesPage(parseThreadRows(document, filterBoardIds), page < pagination.maxPage)
     }
 
     private suspend fun submitSearch(key: String, form: FormBody): Document = searchMutex.withLock {
@@ -156,11 +159,23 @@ class SouthPlus(
         document
     }
 
-    private fun parseThreadRows(document: Document): List<SAnime> {
+    private fun parseThreadRows(
+        document: Document,
+        filterBoardIds: Set<Int>? = null,
+    ): List<SAnime> {
         val result = ArrayList<SAnime>()
         val seen = HashSet<String>()
         for (row in document.select("tr.tr3")) {
             if (row.selectFirst("img[src*='headtopic_2'], img[src*='headtopic_3']") != null) continue
+
+            val boardLink = row.select("a[href*='thread.php?fid-']")
+                .firstOrNull { it.text().isNotBlank() }
+            if (filterBoardIds != null) {
+                val boardId = boardLink?.attr("href")?.let {
+                    FID_REGEX.find(it)?.groupValues?.get(1)?.toIntOrNull()
+                }
+                if (boardId == null || boardId !in filterBoardIds) continue
+            }
 
             val link = row.selectFirst("h3 a[href*='read.php?tid-']")
                 ?: row.select("th a[href*='read.php?tid-']")
@@ -169,9 +184,7 @@ class SouthPlus(
             val id = TID_REGEX.find(link.attr("href"))?.groupValues?.get(1) ?: continue
             if (!seen.add(id)) continue
 
-            val board = row.select("a[href*='thread.php?fid-']")
-                .firstOrNull { it.text().isNotBlank() }
-                ?.text()
+            val board = boardLink?.text()
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
             val author = row.selectFirst("a[href*='u.php'][href*='show-uid']")
@@ -477,6 +490,13 @@ class SouthPlus(
     private fun boardOf(filters: AnimeFilterList): Int =
         BOARD_IDS.getOrNull((filters.getOrNull(0) as? BoardFilter)?.state ?: 0) ?: 0
 
+    /** 站点搜索不展开父版块；资源区大类按子版块结果过滤。 */
+    private fun boardFilter(board: Int): Set<Int>? = when (board) {
+        RESOURCE_BOARD -> RESOURCE_BOARD_IDS
+        NET_BOARD -> NET_BOARD_IDS
+        else -> null
+    }
+
     private fun sortOf(filters: AnimeFilterList): String =
         SORT_VALUES.getOrNull((filters.getOrNull(1) as? SortFilter)?.state ?: 0) ?: "postdate"
 
@@ -508,6 +528,7 @@ class SouthPlus(
         private const val RESOURCE_TIME = "604800"
         private const val SEARCH_INTERVAL_MS = 10_500L
         private const val MAX_SEARCH_SESSIONS = 12
+        private const val NET_BOARD = 170
 
         private const val LOGIN_MESSAGE =
             "南+：还没有登录。请点右上角在 WebView 打开南+并登录（扩展会共用该登录状态），然后回来刷新。"
@@ -516,10 +537,17 @@ class SouthPlus(
 
         private val TID_REGEX = Regex("tid-(\\d+)")
         private val TID_QUERY_REGEX = Regex("tid=(\\d+)")
+        private val FID_REGEX = Regex("fid-(\\d+)")
         private val PAGE_REGEX = Regex("-page-(\\d+)")
         private val SEARCH_PAGE_REGEX = Regex("-page-(\\d+)\\.html")
         private val VIDEO_REGEX = Regex("""\.(?:mp4|webm|m3u8)(?:[?#].*)?$""", RegexOption.IGNORE_CASE)
         private val AUTHOR_LINK_LABELS = setOf("作者资料", "发送短消息", "加为好友", "使用道具")
+
+        private val RESOURCE_BOARD_IDS = setOf(
+            13,
+            14, 128, 4, 73, 5, 109, 6, 201, 221, 222,
+        )
+        private val NET_BOARD_IDS = setOf(170, 171, 172, 173, 174)
 
         private val BOARD_NAMES = arrayOf(
             "全部版块",
