@@ -47,7 +47,7 @@ import java.util.concurrent.TimeUnit
  * - 论坛板块需要会员登录。登录态由 Aniyomi 的 WebView 与扩展共享 CookieManager：
  *   在 WebView 打开南+ 并登录，再回来刷新即可。
  * - 站点会把登录会话和 User-Agent 绑定，所以请求必须使用与内置 WebView 相同的 UA。
- * - 顶部「热门 / 最近更新」读取免空资源区各子版块按发帖时间排列的主题，只保留近一周内新发布的帖子，
+ * - 顶部「热门 / 最近更新」读取免空 + 网赚资源区各子版块按发帖时间排列的主题，只保留近一周内新发布的帖子，
  *   再在本地按回复数 / 最后回复时间排序。不按「最后回复」筛选，避免老帖被顶起来就混进榜单；
  *   逐子版块读取也不会出现全站搜索过滤后整页为空的问题。
  * - 列表封面走本机图片代理：列表先返回，由 Aniyomi 的图片加载器按需访问代理，
@@ -123,7 +123,7 @@ class SouthPlus(
         .set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
-        AnimeFilter.Header("热门/最近更新 = 免空资源区各子版块近一周新发布的主题，热门按回复数、最近更新按最后回复排序；搜索页选免空/网赚资源区时也会合并筛选其子版块。"),
+        AnimeFilter.Header("热门/最近更新 = 免空+网赚资源区各子版块近期新帖（每个子版块取最新约 2 页，只保留近一周内发布），热门按回复数、最近更新按最后回复排序；搜索页选免空/网赚资源区时也会合并筛选其子版块。"),
         BoardFilter(),
         SortFilter(),
         TimeFilter(),
@@ -207,6 +207,7 @@ class SouthPlus(
      * 热门/最近更新：逐个子版块读取按发帖时间排序的主题，保留近一周内新发布的帖子，
      * 再按回复数或最后回复时间排序。这样不会把被顶起来的老帖算进来，
      * 也不会因为全站搜索里茶馆/求物占绝大多数而出现整页被筛空的情况。
+     * 网赚区发帖量很大，每个子版块最多翻 2 页，避免一次刷新请求几十页。
      */
     private suspend fun resourceFeedPage(page: Int, sort: String): AnimesPage = feedMutex.withLock {
         val key = "resource-$sort"
@@ -875,7 +876,8 @@ class SouthPlus(
         private const val MAX_PREVIEWS = 80
         private const val RESOURCE_BOARD = 13
         private const val FEED_WINDOW_MS = 7L * 24 * 60 * 60 * 1000
-        private const val MAX_FEED_PAGES_PER_BOARD = 10
+        // 每个子版块最多翻 2 页；网赚区一周有上千个新帖，全量抓会一次请求几十页。
+        private const val MAX_FEED_PAGES_PER_BOARD = 2
         private const val PAGE_SIZE = 50
         private const val SEARCH_INTERVAL_MS = 10_500L
         private const val MAX_SEARCH_SESSIONS = 12
@@ -910,6 +912,10 @@ class SouthPlus(
             FeedBoard(6, "游戏资源"),
             FeedBoard(201, "COSPLAY"),
             FeedBoard(221, "GALGAME汉化区"),
+            FeedBoard(171, "网赚·CG资源"),
+            FeedBoard(172, "网赚·实用动画"),
+            FeedBoard(173, "网赚·实用漫画"),
+            FeedBoard(174, "网赚·游戏资源"),
         )
 
         private val RESOURCE_BOARD_IDS = setOf(
