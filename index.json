@@ -138,10 +138,10 @@
   {
     "name": "Aniyomi: SouthPlus",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.southplus",
-    "apk": "aniyomi-all.southplus-v16.1.apk",
+    "apk": "aniyomi-all.southplus-v16.2.apk",
     "lang": "all",
-    "code": 1,
-    "version": "16.1",
+    "code": 2,
+    "version": "16.2",
     "nsfw": 1,
     "sources": [
       {
