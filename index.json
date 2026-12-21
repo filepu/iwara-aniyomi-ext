@@ -85,6 +85,40 @@
     ]
   },
   {
+    "name": "Aniyomi: JiuShengKu",
+    "pkg": "eu.kanade.tachiyomi.animeextension.all.jiushengku",
+    "apk": "aniyomi-all.jiushengku-v16.1.apk",
+    "lang": "all",
+    "code": 1,
+    "version": "16.1",
+    "nsfw": 1,
+    "sources": [
+      {
+        "name": "玖生库",
+        "lang": "zh",
+        "id": "9051145224197230907",
+        "baseUrl": "https://jiushengku.com"
+      }
+    ]
+  },
+  {
+    "name": "Aniyomi: KKnow",
+    "pkg": "eu.kanade.tachiyomi.animeextension.all.kknow",
+    "apk": "aniyomi-all.kknow-v16.1.apk",
+    "lang": "all",
+    "code": 1,
+    "version": "16.1",
+    "nsfw": 1,
+    "sources": [
+      {
+        "name": "KKnow",
+        "lang": "en",
+        "id": "6443097258048229670",
+        "baseUrl": "https://kknow.cc"
+      }
+    ]
+  },
+  {
     "name": "Aniyomi: MoeFantasy",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.mhh1",
     "apk": "aniyomi-all.mhh1-v16.17.apk",
@@ -98,6 +132,23 @@
         "lang": "zh",
         "id": "6317932483063453885",
         "baseUrl": "https://www.mhh1.com"
+      }
+    ]
+  },
+  {
+    "name": "Aniyomi: Pawchive",
+    "pkg": "eu.kanade.tachiyomi.animeextension.all.pawchive",
+    "apk": "aniyomi-all.pawchive-v16.1.apk",
+    "lang": "all",
+    "code": 1,
+    "version": "16.1",
+    "nsfw": 1,
+    "sources": [
+      {
+        "name": "Pawchive",
+        "lang": "en",
+        "id": "7977371596951466039",
+        "baseUrl": "https://pawchive.pw"
       }
     ]
   },
