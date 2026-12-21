@@ -41,8 +41,6 @@ class WallpaperEngine(
     override val baseUrl = "$SITE/app/$APP_ID/workshop/"
     override val supportsLatest = true
 
-    override fun getHomeUrl(): String = baseUrl
-
     // ============================== 列表 ==============================
 
     /** 「在浏览器打开 / WebView」必须进 Steam 作品页，不能进详情用的 WebAPI 地址。 */
