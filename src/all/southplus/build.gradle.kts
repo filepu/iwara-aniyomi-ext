@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "SouthPlus"
-    versionCode = 3
+    versionCode = 4
     contentWarning = ContentWarning.NSFW
     libVersion = "16"
 
@@ -15,4 +15,8 @@ yuzono {
         lang = "zh"
         baseUrl = "https://www.south-plus.net"
     }
+}
+
+dependencies {
+    implementation(project(":lib:imgserver"))
 }

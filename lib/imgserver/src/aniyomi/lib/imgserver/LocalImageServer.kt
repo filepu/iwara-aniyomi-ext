@@ -28,7 +28,7 @@ class LocalImageServer(
     private val userAgent: String,
     private val referer: String? = null,
     private val maxCacheEntries: Int = 32,
-    private val transform: (ByteArray) -> ByteArray = { it },
+    private val transform: (ByteArray) -> ByteArray? = { it },
 ) : NanoHTTPD(port) {
 
     private val tag by lazy { javaClass.simpleName }
@@ -152,7 +152,8 @@ class ImageServerManager(
     private val userAgent: String,
     private val referer: String? = null,
     private val preferredPort: Int = LocalImageServer.DEFAULT_PORT,
-    private val transform: (ByteArray) -> ByteArray = { it },
+    private val transform: (ByteArray) -> ByteArray? = { it },
+    private val maxCacheEntries: Int = 32,
 ) {
     private var server: LocalImageServer? = null
 
@@ -167,6 +168,7 @@ class ImageServerManager(
                     client = client,
                     userAgent = userAgent,
                     referer = referer,
+                    maxCacheEntries = maxCacheEntries,
                     transform = transform,
                 )
                 started.startServer()

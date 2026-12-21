@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.animeextension.all.southplus
 import android.text.Html
 import android.webkit.CookieManager
 import android.webkit.WebSettings
+import aniyomi.lib.imgserver.ImageServerManager
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimeUpdateStrategy
@@ -24,9 +25,13 @@ import kotlinx.coroutines.sync.withLock
 import okhttp3.CacheControl
 import okhttp3.FormBody
 import okhttp3.Headers
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.Response
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.util.concurrent.TimeUnit
 
 /**
  * 南+ (South Plus) 论坛只读浏览源。
@@ -37,6 +42,8 @@ import org.jsoup.nodes.Element
  * - 站点会把登录会话和 User-Agent 绑定，所以请求必须使用与内置 WebView 相同的 UA。
  * - 顶部「热门 / 最近更新」只取免空资源区近一周的空关键词搜索结果，分别按回复数和最后回复排序。
  *   站点搜索不支持直接搜父版块 13，所以先搜全站，再按免空资源区的子版块过滤结果。
+ * - 列表封面走本机图片代理：列表先返回，由 Aniyomi 的图片加载器按需访问代理，
+ *   代理再异步读取帖子首图并回传，因此信息流不用等 50 个详情页。
  */
 @Source
 class SouthPlus(
@@ -52,6 +59,32 @@ class SouthPlus(
     private val webViewUserAgent: String by lazy {
         runCatching { WebSettings.getDefaultUserAgent(applicationContext) }
             .getOrDefault(FALLBACK_USER_AGENT)
+    }
+
+    /** 图片代理单独用较短超时，避免一个慢封面长时间占着加载状态。 */
+    private val imageClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .callTimeout(IMAGE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /**
+     * 信息流里的封面只是本机 URL，Coil 真正显示时才来访问。
+     * 代理收到请求后抓帖子首图并返回图片字节，实现列表异步补封面。
+     */
+    private val imageServer by lazy {
+        ImageServerManager(
+            client = imageClient,
+            userAgent = webViewUserAgent,
+            referer = "$baseUrl/",
+            preferredPort = COVER_PORT,
+            maxCacheEntries = 4,
+            transform = ::coverBytes,
+        )
+    }
+
+    init {
+        runCatching { imageServer.ensureStarted() }
     }
 
     private val searchHeaders: Headers by lazy {
@@ -196,6 +229,7 @@ class SouthPlus(
                 SAnime.create().apply {
                     url = "/read.php?tid-$id.html"
                     title = link.text().trim().ifBlank { "南+ #$id" }
+                    thumbnail_url = coverUrl(id)
                     this.author = author
                     genre = board
                     description = board?.let { "南+ · $it" }
@@ -437,6 +471,42 @@ class SouthPlus(
         return headers.newBuilder().set("Cookie", cookie).build()
     }
 
+    private fun coverUrl(tid: String): String? =
+        runCatching { imageServer.urlFor(threadUrl(tid)) }.getOrNull()
+
+    /** 图片代理把帖子页 HTML 交给这里，提取首帖第一张非表情图并取回图片字节。 */
+    private fun coverBytes(htmlBytes: ByteArray): ByteArray? {
+        val document = Jsoup.parse(String(htmlBytes, Charsets.UTF_8), baseUrl)
+        val content = document.selectFirst("div.tpc_content") ?: return null
+        val imageUrl = imageUrls(content).firstOrNull() ?: return null
+        return fetchImageBytes(imageUrl)
+    }
+
+    private fun fetchImageBytes(url: String): ByteArray? = runCatching {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", webViewUserAgent)
+            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+            .header("Referer", "$baseUrl/")
+            .build()
+        imageClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return@use null
+            val bytes = response.body.bytes()
+            bytes.takeIf(::looksLikeImage)
+        }
+    }.getOrNull()
+
+    private fun looksLikeImage(bytes: ByteArray): Boolean = when {
+        bytes.size > 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> true
+        bytes.size > 8 && bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() -> true
+        bytes.size > 6 && bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() -> true
+        bytes.size > 12 && bytes.copyOfRange(0, 4).contentEquals("RIFF".toByteArray()) &&
+            bytes.copyOfRange(8, 12).contentEquals("WEBP".toByteArray()) -> true
+        bytes.size > 2 && bytes[0] == 'B'.code.toByte() && bytes[1] == 'M'.code.toByte() -> true
+        bytes.size > 12 && bytes.copyOfRange(4, 8).contentEquals("ftyp".toByteArray()) -> true
+        else -> false
+    }
+
     private fun plainText(html: String): String {
         val text = runCatching {
             Html.fromHtml(html, Html.FROM_HTML_MODE_LEGACY).toString()
@@ -529,6 +599,8 @@ class SouthPlus(
         private const val SEARCH_INTERVAL_MS = 10_500L
         private const val MAX_SEARCH_SESSIONS = 12
         private const val NET_BOARD = 170
+        private const val COVER_PORT = 18947
+        private const val IMAGE_TIMEOUT_SECONDS = 45L
 
         private const val LOGIN_MESSAGE =
             "南+：还没有登录。请点右上角在 WebView 打开南+并登录（扩展会共用该登录状态），然后回来刷新。"
