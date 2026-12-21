@@ -26,6 +26,9 @@ import java.util.Locale
  * 只做浏览：列表、搜索、分类筛选、详情（封面 / 简介 / 标签 / 订阅数 / 大小）。
  * 创意工坊的作品是 Steam 加密的 .pkg，且匿名账号拿不到 431960 的下载许可，
  * 所以这里不提供播放；点「在浏览器打开」会进入 Steam 作品页订阅下载。
+ *
+ * WebView 与扩展共享 Aniyomi 的 CookieManager：在工坊里登录 Steam 后，列表和详情请求
+ * 会自动带上登录态（例如年龄分级 / 成人内容需要的会话）。
  */
 @Source
 class WallpaperEngine(
@@ -34,14 +37,17 @@ class WallpaperEngine(
 ) : AnimeHttpSource() {
 
     override val name = "小红车工坊"
-    override val baseUrl = "https://steamcommunity.com"
+    // 源码页 / 扩展详情页的 WebView 默认打开 baseUrl，所以直接指到小红车工坊。
+    override val baseUrl = "$SITE/app/$APP_ID/workshop/"
     override val supportsLatest = true
+
+    override fun getHomeUrl(): String = baseUrl
 
     // ============================== 列表 ==============================
 
     /** 「在浏览器打开 / WebView」必须进 Steam 作品页，不能进详情用的 WebAPI 地址。 */
     override fun getAnimeUrl(anime: SAnime): String =
-        "$baseUrl/sharedfiles/filedetails/?id=${idOf(anime.url)}"
+        "$SITE/sharedfiles/filedetails/?id=${idOf(anime.url)}"
 
     override fun getEpisodeUrl(episode: SEpisode): String = episode.url
 
@@ -95,7 +101,7 @@ class WallpaperEngine(
         tags: List<String> = emptyList(),
         days: String? = null,
     ): String {
-        val sb = StringBuilder(baseUrl)
+        val sb = StringBuilder(SITE)
         sb.append("/workshop/browse/?appid=").append(APP_ID)
         sb.append("&section=readytouseitems&browsesort=").append(sort)
         sb.append("&p=").append(page)
@@ -125,7 +131,7 @@ class WallpaperEngine(
             val summary = field(chunk, "short_description").orEmpty()
             list.add(
                 SAnime.create().apply {
-                    url = "$baseUrl/sharedfiles/filedetails/?id=$id"
+                    url = "$SITE/sharedfiles/filedetails/?id=$id"
                     this.title = title
                     thumbnail_url = preview
                     description = summary
@@ -187,7 +193,7 @@ class WallpaperEngine(
         val data = parseDetails(response)
         val tags = tagsOf(data)
         return SAnime.create().apply {
-            url = "$baseUrl/sharedfiles/filedetails/?id=$id"
+            url = "$SITE/sharedfiles/filedetails/?id=$id"
             title = data.optString("title").ifBlank { "作品 $id" }
             thumbnail_url = data.optString("preview_url")
             author = "Steam 创意工坊 · 小红车"
@@ -269,7 +275,7 @@ class WallpaperEngine(
     private fun placeholderEpisodes(id: String): List<SEpisode> =
         listOf(
             SEpisode.create().apply {
-                url = "$baseUrl/sharedfiles/filedetails/?id=$id"
+                url = "$SITE/sharedfiles/filedetails/?id=$id"
                 name = "仅浏览 · 请在浏览器打开作品页"
                 episode_number = 1f
                 scanlator = "小红车工坊"
@@ -341,6 +347,7 @@ class WallpaperEngine(
         .add("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
     companion object {
+        private const val SITE = "https://steamcommunity.com"
         private const val APP_ID = "431960"
         private const val API_URL = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/?format=json"
         private const val DESKTOP_UA =

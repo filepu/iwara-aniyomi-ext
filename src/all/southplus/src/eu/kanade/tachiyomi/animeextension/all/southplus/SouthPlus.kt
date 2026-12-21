@@ -1,0 +1,539 @@
+package eu.kanade.tachiyomi.animeextension.all.southplus
+
+import android.text.Html
+import android.webkit.CookieManager
+import android.webkit.WebSettings
+import eu.kanade.tachiyomi.animesource.model.AnimeFilter
+import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+import eu.kanade.tachiyomi.animesource.model.AnimeUpdateStrategy
+import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.SAnime
+import eu.kanade.tachiyomi.animesource.model.SEpisode
+import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.network.post
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.applicationContext
+import okhttp3.CacheControl
+import okhttp3.FormBody
+import okhttp3.Headers
+import okhttp3.Response
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+
+/**
+ * 南+ (South Plus) 论坛只读浏览源。
+ *
+ * - 列表 / 搜索 / 帖子详情 / 首帖图片和 GIF 预览；网盘和附件不在插件里下载。
+ * - 论坛板块需要会员登录。登录态由 Aniyomi 的 WebView 与扩展共享 CookieManager：
+ *   在 WebView 打开南+ 并登录，再回来刷新即可。
+ * - 站点会把登录会话和 User-Agent 绑定，所以请求必须使用与内置 WebView 相同的 UA。
+ */
+@Source
+class SouthPlus(
+    override val lang: String,
+    override val id: Long,
+) : AniSource() {
+
+    override val name = "南+"
+    override val baseUrl = "https://www.south-plus.net"
+    override val supportsLatest = true
+
+    /** 站点要求登录会话与 WebView 的 UA 一致；默认 UA 从系统 WebView 获取。 */
+    private val webViewUserAgent: String by lazy {
+        runCatching { WebSettings.getDefaultUserAgent(applicationContext) }
+            .getOrDefault(FALLBACK_USER_AGENT)
+    }
+
+    private val searchHeaders: Headers by lazy {
+        headers.newBuilder()
+            .set("Referer", "$baseUrl/search.php")
+            .build()
+    }
+
+    private var lastSearchKey: String? = null
+    private var searchPagePrefix: String? = null
+
+    // ============================== 列表 ==============================
+
+    override fun headersBuilder(): Headers.Builder = super.headersBuilder()
+        .set("User-Agent", webViewUserAgent)
+        .set("Referer", "$baseUrl/")
+        .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+
+    override fun getFilterList(): AnimeFilterList = AnimeFilterList(
+        AnimeFilter.Header("热门/最新是南+全站动态；搜索可用板块、排序和时间筛选。"),
+        BoardFilter(),
+        SortFilter(),
+        TimeFilter(),
+    )
+
+    override suspend fun getPopularAnime(page: Int): AnimesPage {
+        if (page > 1) return AnimesPage(emptyList(), false)
+        return AnimesPage(parseThreadRows(getDocument(search2Url("replies"))), false)
+    }
+
+    override suspend fun getLatestUpdates(page: Int): AnimesPage {
+        if (page > 1) return AnimesPage(emptyList(), false)
+        return AnimesPage(parseThreadRows(getDocument(search2Url("postdate"))), false)
+    }
+
+    override suspend fun getSearchAnime(
+        page: Int,
+        query: String,
+        filters: AnimeFilterList,
+    ): AnimesPage {
+        val board = boardOf(filters)
+        val sort = sortOf(filters)
+        val time = timeOf(filters)
+        val keyword = query.trim()
+        val useSearch = keyword.isNotEmpty() || time != "all"
+
+        if (useSearch) {
+            return searchPage(page, keyword, board, time, sort)
+        }
+
+        if (board == 0) {
+            if (page > 1) return AnimesPage(emptyList(), false)
+            return AnimesPage(parseThreadRows(getDocument(search2Url(sort))), false)
+        }
+
+        val document = getDocument(boardUrl(board, sort, page))
+        return AnimesPage(parseThreadRows(document), hasNextBoardPage(document, board, page))
+    }
+
+    private suspend fun searchPage(
+        page: Int,
+        keyword: String,
+        board: Int,
+        time: String,
+        sort: String,
+    ): AnimesPage {
+        val key = "$keyword\u0000$board\u0000$time\u0000$sort"
+        val document = if (page <= 1) {
+            lastSearchKey = key
+            searchPagePrefix = null
+            val form = FormBody.Builder()
+                .add("step", "2")
+                .add("keyword", keyword)
+                .add("method", "OR")
+                .add("sch_area", "0")
+                .add("f_fid", if (board == 0) "all" else board.toString())
+                .add("sch_time", time)
+                .add("orderway", sort)
+                .add("asc", "DESC")
+                .add("submit", "提 交")
+                .build()
+            searchDocument(form)
+        } else {
+            if (lastSearchKey != key) {
+                throw Exception("南+：搜索会话已过期，请返回第一页重新搜索。")
+            }
+            val prefix = searchPagePrefix
+                ?: throw Exception("南+：搜索会话已过期，请返回第一页重新搜索。")
+            getDocument("$prefix$page.html", searchHeaders)
+        }
+
+        val maxPage = parseSearchPagination(document)
+        return AnimesPage(parseThreadRows(document), page < maxPage)
+    }
+
+    private fun parseThreadRows(document: Document): List<SAnime> {
+        val result = ArrayList<SAnime>()
+        val seen = HashSet<String>()
+        for (row in document.select("tr.tr3")) {
+            if (row.selectFirst("img[src*='headtopic_2'], img[src*='headtopic_3']") != null) continue
+
+            val link = row.selectFirst("h3 a[href*='read.php?tid-']")
+                ?: row.select("th a[href*='read.php?tid-']")
+                    .firstOrNull { it.text().isNotBlank() }
+                ?: continue
+            val id = TID_REGEX.find(link.attr("href"))?.groupValues?.get(1) ?: continue
+            if (!seen.add(id)) continue
+
+            val board = row.select("a[href*='thread.php?fid-']")
+                .firstOrNull { it.text().isNotBlank() }
+                ?.text()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            val author = row.selectFirst("a[href*='u.php'][href*='show-uid']")
+                ?.text()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+
+            result.add(
+                SAnime.create().apply {
+                    url = "/read.php?tid-$id.html"
+                    title = link.text().trim().ifBlank { "南+ #$id" }
+                    this.author = author
+                    genre = board
+                    description = board?.let { "南+ · $it" }
+                    status = SAnime.COMPLETED
+                    update_strategy = AnimeUpdateStrategy.ONLY_FETCH_ONCE
+                    initialized = false
+                },
+            )
+        }
+        return result
+    }
+
+    // ============================== 详情 / 剧集 ==============================
+
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime, episodes)
+
+        val id = tidOf(anime.url)
+        val document = getDocument(threadUrl(id))
+        val newAnime = if (fetchDetails) parseThreadAnime(document, id) else anime
+        val newEpisodes = if (fetchEpisodes) parseThreadEpisodes(document) else episodes
+        return SAnimeUpdate(newAnime, newEpisodes)
+    }
+
+    private fun parseThreadAnime(document: Document, id: String): SAnime {
+        val content = document.selectFirst("div.tpc_content")
+            ?: throw Exception("南+：帖子正文解析失败（可能无权访问或帖子已删除）")
+        val title = document.selectFirst("h1#subject_tpc")
+            ?.text()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: document.title().substringBefore("|").trim().ifBlank { "南+ #$id" }
+
+        val breadcrumbs = document.selectFirst("#breadcrumbs")
+        val categories = breadcrumbs?.select("a.crumbs-item")
+            ?.map { it.text().trim() }
+            ?.filter { it.isNotEmpty() && it != "南+ South Plus" }
+            ?.distinct()
+            .orEmpty()
+        val author = authorOf(document)
+        val published = document.selectFirst("#td_tpc .tiptop .gray")
+            ?.text()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val images = imageUrls(content)
+        val rawBody = plainText(content.html())
+        val body = if (rawBody.length > DESCRIPTION_LIMIT) {
+            rawBody.take(DESCRIPTION_LIMIT) + "…"
+        } else {
+            rawBody
+        }
+
+        val description = buildString {
+            if (categories.isNotEmpty()) append("板块：").append(categories.joinToString(" / ")).append('\n')
+            if (!author.isNullOrBlank()) append("作者：").append(author).append('\n')
+            if (published != null) append("发布：").append(published).append('\n')
+            if (isNotEmpty()) append('\n')
+            append(body.ifBlank { "（正文为空，可能只有图片或附件。）" })
+            append("\n\n原帖：").append(threadUrl(id))
+            append("\n（图片 / GIF 已列在剧集；网盘链接和附件请点右上角在 WebView 打开原帖，登录或购买后查看。）")
+        }
+
+        return SAnime.create().apply {
+            url = "/read.php?tid-$id.html"
+            this.title = title
+            this.author = author
+            genre = categories.joinToString(", ").ifBlank { null }
+            thumbnail_url = images.firstOrNull()
+            this.description = description
+            status = SAnime.COMPLETED
+            update_strategy = AnimeUpdateStrategy.ONLY_FETCH_ONCE
+        }
+    }
+
+    private fun parseThreadEpisodes(document: Document): List<SEpisode> {
+        val content = document.selectFirst("div.tpc_content") ?: return emptyList()
+        return mediaUrls(content).mapIndexed { index, url ->
+            SEpisode.create().apply {
+                this.url = url
+                name = mediaName(url, index + 1)
+                episode_number = (index + 1).toFloat()
+                scanlator = NAME
+            }
+        }.sortedByDescending { it.episode_number }
+    }
+
+    // ============================== 播放 ==============================
+
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
+        if (episode.url.isBlank()) return emptyList()
+        return listOf(Hoster(hosterUrl = episode.url, hosterName = NAME))
+    }
+
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
+        val url = hoster.hosterUrl
+        if (url.isBlank()) return emptyList()
+        return listOf(
+            Video(
+                videoUrl = url,
+                videoTitle = mediaName(url, 1),
+                headers = mediaHeaders(url),
+            ),
+        )
+    }
+
+    // ============================== 网络 ==============================
+
+    private suspend fun getDocument(url: String, requestHeaders: Headers = headers): Document {
+        val response = client.get(
+            url,
+            requestHeaders,
+            cacheControl = CacheControl.FORCE_NETWORK,
+            ensureSuccess = false,
+        )
+        return response.toDocument()
+    }
+
+    private suspend fun searchDocument(form: FormBody): Document {
+        val response = client.post(
+            "$baseUrl/search.php?",
+            searchHeaders,
+            form,
+            ensureSuccess = false,
+        )
+        return response.toDocument()
+    }
+
+    private fun Response.toDocument(): Document = use { response ->
+        if (!response.isSuccessful) throw Exception("南+：HTTP ${response.code}")
+        val document = response.asJsoup()
+        checkPage(document)
+        document
+    }
+
+    private fun checkPage(document: Document) {
+        val title = document.title()
+        if (title.contains("Just a moment", ignoreCase = true) ||
+            title.contains("Attention Required", ignoreCase = true) ||
+            document.selectFirst("form#challenge-form") != null
+        ) {
+            throw Exception(CLOUDFLARE_MESSAGE)
+        }
+
+        // 登录后的页头一定带「退出」；没有就说明当前请求没有带上有效登录态。
+        if (document.selectFirst("a[href*='action-quit']") == null) {
+            throw Exception(LOGIN_MESSAGE)
+        }
+
+        val text = document.text()
+        if (text.contains("10秒内只能进行一次搜索")) {
+            throw Exception("南+：搜索太频繁，站点限制每 10 秒只能搜索一次，稍后再试。")
+        }
+        if (text.contains("您没有权限") || text.contains("只有注册会员才能进入")) {
+            throw Exception("南+：当前账号无权访问这个板块或帖子。")
+        }
+    }
+
+    // ============================== 解析工具 ==============================
+
+    private fun authorOf(document: Document): String? =
+        document.select("th.r_two a[href*='u.php']")
+            .map { it.text().trim() }
+            .firstOrNull { it.isNotEmpty() && it !in AUTHOR_LINK_LABELS }
+
+    private fun imageUrls(content: Element): List<String> {
+        val urls = ArrayList<String>()
+        for (image in content.select("img")) {
+            val raw = image.attr("data-original-src")
+                .ifBlank { image.attr("data-src") }
+                .ifBlank { image.attr("src") }
+            val url = absoluteUrl(raw) ?: continue
+            if (isSmiley(url)) continue
+            urls.add(url)
+        }
+        return urls.distinct()
+    }
+
+    private fun mediaUrls(content: Element): List<String> {
+        val urls = LinkedHashSet<String>()
+        for (image in content.select("img")) {
+            val raw = image.attr("data-original-src")
+                .ifBlank { image.attr("data-src") }
+                .ifBlank { image.attr("src") }
+            val url = absoluteUrl(raw) ?: continue
+            if (isSmiley(url)) continue
+            urls.add(url)
+        }
+        for (link in content.select("a[href]")) {
+            val url = absoluteUrl(link.attr("href")) ?: continue
+            if (VIDEO_REGEX.containsMatchIn(url)) urls.add(url)
+        }
+        for (source in content.select("video[src], video source[src]")) {
+            val url = absoluteUrl(source.attr("src")) ?: continue
+            urls.add(url)
+        }
+        return urls.take(MAX_PREVIEWS)
+    }
+
+    private fun absoluteUrl(raw: String): String? {
+        val value = raw.trim().removePrefix("./")
+        if (value.isEmpty() || value.startsWith("data:", ignoreCase = true) ||
+            value.startsWith("javascript:", ignoreCase = true)
+        ) {
+            return null
+        }
+        return when {
+            value.startsWith("//") -> "https:$value"
+            value.startsWith("https://", ignoreCase = true) ||
+                value.startsWith("http://", ignoreCase = true) -> value
+            value.startsWith("/") -> baseUrl + value
+            value.startsWith("images/") || value.startsWith("static/") || value.startsWith("js/") -> null
+            else -> "$baseUrl/$value"
+        }
+    }
+
+    private fun isSmiley(url: String): Boolean =
+        url.contains("/post/smile/", ignoreCase = true) ||
+            url.contains("smallface", ignoreCase = true) ||
+            url.contains("smiley", ignoreCase = true)
+
+    private fun mediaName(url: String, index: Int): String = when {
+        url.contains(".gif", ignoreCase = true) -> "动图 $index"
+        VIDEO_REGEX.containsMatchIn(url) -> "视频 $index"
+        else -> "图片 $index"
+    }
+
+    private fun mediaHeaders(url: String): Headers {
+        if (!url.contains("south-plus.net", ignoreCase = true)) return headers
+        val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull().orEmpty()
+        if (cookie.isBlank()) return headers
+        return headers.newBuilder().set("Cookie", cookie).build()
+    }
+
+    private fun plainText(html: String): String {
+        val text = runCatching {
+            Html.fromHtml(html, Html.FROM_HTML_MODE_LEGACY).toString()
+        }.getOrDefault(html)
+        return text
+            .replace('\u00A0', ' ')
+            .lines()
+            .joinToString("\n") { it.trim() }
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
+    }
+
+    private fun parseSearchPagination(document: Document): Int {
+        var maxPage = 0
+        for (link in document.select("a[href*='search.php'][href*='-page-']")) {
+            val href = link.absUrl("href").ifBlank { link.attr("href") }
+            val page = SEARCH_PAGE_REGEX.find(href)?.groupValues?.get(1)?.toIntOrNull() ?: continue
+            if (page > maxPage) maxPage = page
+            if (searchPagePrefix == null) {
+                val marker = href.indexOf("-page-")
+                if (marker > 0) {
+                    val pageStart = marker + "-page-".length
+                    val pageEnd = href.indexOf(".html", pageStart)
+                    if (pageEnd > pageStart) searchPagePrefix = href.substring(0, pageStart)
+                }
+            }
+        }
+        return maxPage
+    }
+
+    private fun hasNextBoardPage(document: Document, board: Int, page: Int): Boolean {
+        var maxPage = 0
+        for (link in document.select("a[href]")) {
+            val href = link.attr("href")
+            if (!href.contains("fid-$board")) continue
+            val pageNumber = PAGE_REGEX.find(href)?.groupValues?.get(1)?.toIntOrNull() ?: continue
+            if (pageNumber > maxPage) maxPage = pageNumber
+        }
+        return page < maxPage
+    }
+
+    private fun tidOf(url: String): String {
+        TID_REGEX.find(url)?.let { return it.groupValues[1] }
+        TID_QUERY_REGEX.find(url)?.let { return it.groupValues[1] }
+        throw Exception("南+：无效的帖子地址")
+    }
+
+    private fun boardOf(filters: AnimeFilterList): Int =
+        BOARD_IDS.getOrNull((filters.getOrNull(0) as? BoardFilter)?.state ?: 0) ?: 0
+
+    private fun sortOf(filters: AnimeFilterList): String =
+        SORT_VALUES.getOrNull((filters.getOrNull(1) as? SortFilter)?.state ?: 0) ?: "postdate"
+
+    private fun timeOf(filters: AnimeFilterList): String =
+        TIME_VALUES.getOrNull((filters.getOrNull(2) as? TimeFilter)?.state ?: 0) ?: "all"
+
+    private fun search2Url(sort: String): String =
+        "$baseUrl/search2.php?orderway-$sort-asc-desc-newatc-1.html"
+
+    private fun boardUrl(board: Int, sort: String, page: Int): String =
+        "$baseUrl/thread.php?fid-$board-orderway-$sort-page-$page.html"
+
+    private fun threadUrl(id: String): String = "$baseUrl/read.php?tid-$id.html"
+
+    private class BoardFilter : AnimeFilter.Select<String>("板块", BOARD_NAMES)
+
+    private class SortFilter : AnimeFilter.Select<String>("排序", SORT_NAMES)
+
+    private class TimeFilter : AnimeFilter.Select<String>("时间", TIME_NAMES)
+
+    companion object {
+        private const val NAME = "南+"
+        private const val FALLBACK_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
+                "Chrome/131.0.0.0 Mobile Safari/537.36"
+        private const val DESCRIPTION_LIMIT = 2500
+        private const val MAX_PREVIEWS = 80
+
+        private const val LOGIN_MESSAGE =
+            "南+：还没有登录。请点右上角在 WebView 打开南+并登录（扩展会共用该登录状态），然后回来刷新。"
+        private const val CLOUDFLARE_MESSAGE =
+            "南+：被 Cloudflare 拦住，请先在 Aniyomi 的 WebView 打开南+完成验证，再回来刷新。"
+
+        private val TID_REGEX = Regex("tid-(\\d+)")
+        private val TID_QUERY_REGEX = Regex("tid=(\\d+)")
+        private val PAGE_REGEX = Regex("-page-(\\d+)")
+        private val SEARCH_PAGE_REGEX = Regex("-page-(\\d+)\\.html")
+        private val VIDEO_REGEX = Regex("""\.(?:mp4|webm|m3u8)(?:[?#].*)?$""", RegexOption.IGNORE_CASE)
+        private val AUTHOR_LINK_LABELS = setOf("作者资料", "发送短消息", "加为好友", "使用道具")
+
+        private val BOARD_NAMES = arrayOf(
+            "全部版块",
+            "免空资源区（各分区最新）",
+            "CG资源", "同人音声", "实用动画", "高清里番", "实用漫画", "游戏资源", "COSPLAY",
+            "GALGAME汉化区",
+            "网赚资源区", "网赚·CG资源", "网赚·实用动画", "网赚·实用漫画", "网赚·游戏资源",
+            "询问&求物", "茶馆", "茶楼", "AI交流", "ACG交流", "轻小说", "自扫小说图源区", "原创绘画", "原创小说区",
+            "蜜柑计划", "事务受理",
+            "C108 会场", "C108 同人志&CG",
+            "C107 会场", "C107 同人志&CG",
+            "C106 会场", "C106 同人志&CG",
+            "C105 会场", "C105 同人志&CG",
+            "C104 会场", "C104 同人志&CG",
+            "C103 会场",
+            "サンクリ", "Comic1☆", "其他同人志", "一般漫画", "例大祭&紅楼夢", "汉化本发布", "旧物仓库",
+        )
+        private val BOARD_IDS = intArrayOf(
+            0, 13,
+            14, 128, 4, 73, 5, 6, 201,
+            221,
+            170, 171, 172, 173, 174,
+            48, 9, 188, 208, 8, 12, 83, 17, 195,
+            124, 2,
+            229, 230,
+            226, 227,
+            223, 224,
+            136, 219,
+            107, 216,
+            218,
+            44, 46, 47, 16, 45, 36, 43,
+        )
+
+        private val SORT_NAMES = arrayOf("最新发帖", "最后回复", "回复最多", "浏览最多")
+        private val SORT_VALUES = arrayOf("postdate", "lastpost", "replies", "hits")
+
+        private val TIME_NAMES = arrayOf("不限时间", "最新主题", "1天内", "1周内", "1个月内", "3个月内", "1年内")
+        private val TIME_VALUES = arrayOf("all", "newatc", "86400", "604800", "2592000", "7776000", "31536000")
+    }
+}

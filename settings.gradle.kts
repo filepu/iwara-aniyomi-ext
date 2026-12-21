@@ -46,6 +46,7 @@ loadIndividualExtension("all", "we")
 loadIndividualExtension("all", "bilibili")
 loadIndividualExtension("all", "asmrone")
 loadIndividualExtension("all", "civitai")
+loadIndividualExtension("all", "southplus")
 
 /**
  * ===================================== COMMON CONFIGURATION ======================================
