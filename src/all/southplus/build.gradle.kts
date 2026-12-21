@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "SouthPlus"
-    versionCode = 8
+    versionCode = 9
     contentWarning = ContentWarning.NSFW
     libVersion = "16"
 

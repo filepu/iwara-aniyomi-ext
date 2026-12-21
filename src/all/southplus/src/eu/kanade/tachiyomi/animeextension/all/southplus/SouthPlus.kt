@@ -783,8 +783,10 @@ class SouthPlus(
         throw Exception("南+：无效的帖子地址")
     }
 
-    private fun boardOf(filters: AnimeFilterList): Int =
-        BOARD_IDS.getOrNull((filters.getOrNull(0) as? BoardFilter)?.state ?: 0) ?: 0
+    private fun boardOf(filters: AnimeFilterList): Int {
+        val state = filters.filterIsInstance<BoardFilter>().firstOrNull()?.state ?: 0
+        return BOARD_IDS.getOrNull(state) ?: 0
+    }
 
     /** 站点搜索不展开父版块；资源区大类按子版块结果过滤。 */
     private fun boardFilter(board: Int): Set<Int>? = when (board) {
@@ -808,11 +810,15 @@ class SouthPlus(
         return if (secondary != 0) secondary else a.tid.compareTo(b.tid)
     }
 
-    private fun sortOf(filters: AnimeFilterList): String =
-        SORT_VALUES.getOrNull((filters.getOrNull(1) as? SortFilter)?.state ?: 0) ?: "postdate"
+    private fun sortOf(filters: AnimeFilterList): String {
+        val state = filters.filterIsInstance<SortFilter>().firstOrNull()?.state ?: 0
+        return SORT_VALUES.getOrNull(state) ?: "postdate"
+    }
 
-    private fun timeOf(filters: AnimeFilterList): String =
-        TIME_VALUES.getOrNull((filters.getOrNull(2) as? TimeFilter)?.state ?: 0) ?: "all"
+    private fun timeOf(filters: AnimeFilterList): String {
+        val state = filters.filterIsInstance<TimeFilter>().firstOrNull()?.state ?: 0
+        return TIME_VALUES.getOrNull(state) ?: "all"
+    }
 
     private fun search2Url(sort: String): String =
         "$baseUrl/search2.php?orderway-$sort-asc-desc-newatc-1.html"
