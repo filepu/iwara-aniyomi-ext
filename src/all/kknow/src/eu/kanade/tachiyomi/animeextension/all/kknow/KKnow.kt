@@ -71,6 +71,7 @@ class KKnow(
             referer = "$baseUrl/",
             preferredPort = COVER_PORT,
             maxCacheEntries = 8,
+            accept = HTML_ACCEPT,
             transform = ::coverBytes,
             validateRemote = { it.startsWith("$baseUrl/threads/") },
         )
@@ -859,6 +860,8 @@ class KKnow(
         private const val DESCRIPTION_LIMIT = 3500
         private const val COVER_PORT = 18949
         private const val IMAGE_TIMEOUT_SECONDS = 45L
+        private const val HTML_ACCEPT =
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
 
         private const val CLOUDFLARE_MESSAGE =
             "KKnow：被 Cloudflare 拦住，请先在 Aniyomi 的 WebView 打开 kknow.cc 完成验证，再回来刷新。"

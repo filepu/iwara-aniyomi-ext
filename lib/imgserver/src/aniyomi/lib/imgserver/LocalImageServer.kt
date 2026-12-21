@@ -28,6 +28,7 @@ class LocalImageServer(
     private val userAgent: String,
     private val referer: String? = null,
     private val maxCacheEntries: Int = 32,
+    private val accept: String = DEFAULT_ACCEPT,
     private val transform: (ByteArray) -> ByteArray? = { it },
     private val validateRemote: (String) -> Boolean = { true },
 ) : NanoHTTPD("127.0.0.1", port) {
@@ -112,7 +113,7 @@ class LocalImageServer(
         val builder = Request.Builder()
             .url(remote)
             .header("User-Agent", userAgent)
-            .header("Accept", "image/avif,image/webp,image/*,*/*;q=0.8")
+            .header("Accept", accept)
         referer?.let { builder.header("Referer", it) }
 
         client.newCall(builder.build()).execute().use { response ->
@@ -140,6 +141,7 @@ class LocalImageServer(
     companion object {
         /** Fixed so cover URLs saved in the library keep working across app restarts. */
         const val DEFAULT_PORT = 18946
+        const val DEFAULT_ACCEPT = "image/avif,image/webp,image/*,*/*;q=0.8"
         private const val PATH_PREFIX = "/i/"
     }
 }
@@ -153,6 +155,7 @@ class ImageServerManager(
     private val userAgent: String,
     private val referer: String? = null,
     private val preferredPort: Int = LocalImageServer.DEFAULT_PORT,
+    private val accept: String = LocalImageServer.DEFAULT_ACCEPT,
     private val transform: (ByteArray) -> ByteArray? = { it },
     private val maxCacheEntries: Int = 32,
     private val validateRemote: (String) -> Boolean = { true },
@@ -171,6 +174,7 @@ class ImageServerManager(
                     userAgent = userAgent,
                     referer = referer,
                     maxCacheEntries = maxCacheEntries,
+                    accept = accept,
                     transform = transform,
                     validateRemote = validateRemote,
                 )
