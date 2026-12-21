@@ -170,6 +170,23 @@
     ]
   },
   {
+    "name": "Aniyomi: ZodGame",
+    "pkg": "eu.kanade.tachiyomi.animeextension.all.zodgame",
+    "apk": "aniyomi-all.zodgame-v16.1.apk",
+    "lang": "all",
+    "code": 1,
+    "version": "16.1",
+    "nsfw": 1,
+    "sources": [
+      {
+        "name": "ZodGame",
+        "lang": "zh",
+        "id": "8161175168024339268",
+        "baseUrl": "https://zodgame.xyz"
+      }
+    ]
+  },
+  {
     "name": "Aniyomi: Hanime1.me",
     "pkg": "eu.kanade.tachiyomi.animeextension.zh.hanime1",
     "apk": "aniyomi-zh.hanime1-v14.9.apk",
