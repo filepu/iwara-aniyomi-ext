@@ -816,7 +816,7 @@ class ZodGame(
     private fun imageAttachmentUrls(attachments: List<ApiAttachment>, readaccess: Long): List<String> =
         attachments
             .filter { it.isimage == "1" && attachmentVisible(it, readaccess) }
-            .mapNotNull(::attachmentUrl)
+            .mapNotNull { attachmentUrl(it) }
 
     private fun imageAttachmentUrlsFromJson(attachments: Any?, readaccess: Long): List<String> {
         val nodes = ArrayList<JSONObject>()
