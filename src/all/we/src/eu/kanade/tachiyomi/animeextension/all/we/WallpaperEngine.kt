@@ -60,19 +60,22 @@ class WallpaperEngine(
     override fun latestUpdatesParse(response: Response): AnimesPage = parseList(response)
 
     override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
-        val tag = TAG_VALUES.getOrNull((filters.getOrNull(0) as? AnimeFilter.Select<*>)?.state ?: 0)
-            .orEmpty()
-        val days = DAY_VALUES.getOrNull((filters.getOrNull(1) as? AnimeFilter.Select<*>)?.state ?: 0)
-            .orEmpty()
-        val age = AGE_VALUES.getOrNull((filters.getOrNull(2) as? AnimeFilter.Select<*>)?.state ?: 0)
-            .orEmpty()
+        val sort = sortOf(filters)
+        val tags = buildList {
+            add(typeOf(filters))
+            add(categoryOf(filters))
+            add(ageOf(filters))
+            add(resolutionOf(filters))
+            addAll(selectedTags(filters.filterIsInstance<GenreFilter>().firstOrNull()))
+            addAll(selectedTags(filters.filterIsInstance<FeatureFilter>().firstOrNull()))
+        }.filter { it.isNotBlank() }.distinct()
         return GET(
             browseUrl(
                 page,
-                SORT_TREND,
+                sort.first,
                 query,
-                listOf(tag, age).filter { it.isNotBlank() },
-                days,
+                tags,
+                sort.second,
             ),
             headers,
         )
@@ -81,16 +84,49 @@ class WallpaperEngine(
     override fun searchAnimeParse(response: Response): AnimesPage = parseList(response)
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
-        TagFilter(),
-        PeriodFilter(),
+        AnimeFilter.Header("排序里的「热门·今日/本周/本月/本年」对应 Steam 的趋势时间窗；最新、更新、评分、订阅不叠加时间窗。"),
+        SortFilter(),
+        TypeFilter(),
+        CategoryFilter(),
         AgeFilter(),
+        ResolutionFilter(),
+        AnimeFilter.Header("风格和特性可多选；多选时要求作品同时带有这些标签。"),
+        GenreFilter(),
+        FeatureFilter(),
     )
 
-    private class TagFilter : AnimeFilter.Select<String>("分类", TAG_NAMES)
+    /** 下拉筛选：显示中文标签，提交 Steam 的原始 tag 值。 */
+    private open class OptionFilter(
+        name: String,
+        private val options: Array<Pair<String, String>>,
+    ) : AnimeFilter.Select<String>(name, options.map { it.first }.toTypedArray()) {
+        val selected: String get() = options.getOrNull(state)?.second.orEmpty()
+    }
 
-    private class PeriodFilter : AnimeFilter.Select<String>("时间", DAY_NAMES)
+    private class SortFilter :
+        AnimeFilter.Select<String>("排序 / 时间", SORT_NAMES, SORT_DEFAULT)
 
-    private class AgeFilter : AnimeFilter.Select<String>("年龄分级", AGE_NAMES)
+    private class TypeFilter : OptionFilter("类型", TYPE_OPTIONS)
+
+    private class CategoryFilter : OptionFilter("子类别", CATEGORY_OPTIONS)
+
+    private class AgeFilter : OptionFilter("年龄分级", AGE_OPTIONS)
+
+    private class ResolutionFilter : OptionFilter("分辨率", RESOLUTION_OPTIONS)
+
+    private class GenreFilter : CheckBoxFilterList("风格", GENRE_OPTIONS)
+
+    private class FeatureFilter : CheckBoxFilterList("特性", FEATURE_OPTIONS)
+
+    private class TagCheckBox(label: String, val value: String) : AnimeFilter.CheckBox(label)
+
+    private class CheckBoxFilterList(
+        name: String,
+        options: Array<Pair<String, String>>,
+    ) : AnimeFilter.Group<AnimeFilter.CheckBox>(
+        name,
+        options.map { TagCheckBox(it.first, it.second) },
+    )
 
     private fun browseUrl(
         page: Int,
@@ -110,6 +146,26 @@ class WallpaperEngine(
         if (!days.isNullOrBlank()) sb.append("&days=").append(days)
         return sb.toString()
     }
+
+    private fun sortOf(filters: AnimeFilterList): Pair<String, String?> {
+        val state = filters.filterIsInstance<SortFilter>().firstOrNull()?.state ?: SORT_DEFAULT
+        return SORT_VALUES.getOrNull(state) ?: SORT_VALUES[SORT_DEFAULT]
+    }
+
+    private fun typeOf(filters: AnimeFilterList): String =
+        filters.filterIsInstance<TypeFilter>().firstOrNull()?.selected.orEmpty()
+
+    private fun categoryOf(filters: AnimeFilterList): String =
+        filters.filterIsInstance<CategoryFilter>().firstOrNull()?.selected.orEmpty()
+
+    private fun ageOf(filters: AnimeFilterList): String =
+        filters.filterIsInstance<AgeFilter>().firstOrNull()?.selected.orEmpty()
+
+    private fun resolutionOf(filters: AnimeFilterList): String =
+        filters.filterIsInstance<ResolutionFilter>().firstOrNull()?.selected.orEmpty()
+
+    private fun selectedTags(group: AnimeFilter.Group<AnimeFilter.CheckBox>?): List<String> =
+        group?.state?.filter { it.state }?.mapNotNull { (it as? TagCheckBox)?.value }.orEmpty()
 
     private fun parseList(response: Response): AnimesPage {
         val body = response.body.string().replace("\\\"", "\"")
@@ -352,18 +408,114 @@ class WallpaperEngine(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private const val SORT_TREND = "trend"
         private const val SORT_RECENT = "mostrecent"
+        private const val SORT_DEFAULT = 1
 
-        private val TAG_NAMES = arrayOf(
-            "全部", "视频", "场景", "动漫", "4K", "1080p", "音乐", "自然", "赛博朋克", "像素", "网页", "应用",
+        private val SORT_NAMES = arrayOf(
+            "热门 · 今日（24 小时）",
+            "热门 · 本周（7 天）",
+            "热门 · 本月（30 天）",
+            "热门 · 本年（365 天）",
+            "最新发布",
+            "最近更新",
+            "最高评分",
+            "最多订阅",
         )
-        private val TAG_VALUES = arrayOf(
-            "", "Video", "Scene", "Anime", "4K", "1080p", "Music", "Nature", "Cyberpunk", "Pixel", "Web", "Application",
+        private val SORT_VALUES = arrayOf<Pair<String, String?>>(
+            "trend" to "1",
+            "trend" to "7",
+            "trend" to "30",
+            "trend" to "365",
+            "mostrecent" to null,
+            "lastupdated" to null,
+            "toprated" to null,
+            "totaluniquesubscribers" to null,
         )
-        private val AGE_NAMES = arrayOf(
-            "全部", "Everyone（全年龄）", "Questionable（擦边）", "Mature（R-18）",
+
+        private val TYPE_OPTIONS = arrayOf(
+            Pair("全部", ""),
+            Pair("场景", "Scene"),
+            Pair("视频", "Video"),
+            Pair("应用程序", "Application"),
+            Pair("网页", "Web"),
         )
-        private val AGE_VALUES = arrayOf("", "Everyone", "Questionable", "Mature")
-        private val DAY_NAMES = arrayOf("不限时间", "最近一周", "最近一月", "最近一年")
-        private val DAY_VALUES = arrayOf("", "7", "30", "365")
+        private val CATEGORY_OPTIONS = arrayOf(
+            Pair("全部", ""),
+            Pair("壁纸", "Wallpaper"),
+            Pair("预设", "Preset"),
+            Pair("素材", "Asset"),
+        )
+        private val AGE_OPTIONS = arrayOf(
+            Pair("全部", ""),
+            Pair("Everyone 全年龄", "Everyone"),
+            Pair("Questionable 擦边", "Questionable"),
+            Pair("Mature R-18", "Mature"),
+        )
+        private val RESOLUTION_OPTIONS = arrayOf(
+            Pair("全部", ""),
+            Pair("标清", "Standard Definition"),
+            Pair("1280 × 720 (720p)", "1280 x 720"),
+            Pair("1366 × 768", "1366 x 768"),
+            Pair("1920 × 1080 (1080p)", "1920 x 1080"),
+            Pair("2560 × 1440 (2K)", "2560 x 1440"),
+            Pair("3840 × 2160 (4K)", "3840 x 2160"),
+            Pair("超宽屏·标清", "Ultrawide Standard Definition"),
+            Pair("超宽 2560 × 1080", "Ultrawide 2560 x 1080"),
+            Pair("超宽 3440 × 1440", "Ultrawide 3440 x 1440"),
+            Pair("双屏·标清", "Dual Standard Definition"),
+            Pair("双屏 3840 × 1080", "Dual 3840 x 1080"),
+            Pair("双屏 5120 × 1440", "Dual 5120 x 1440"),
+            Pair("双屏 7680 × 2160", "Dual 7680 x 2160"),
+            Pair("三屏·标清", "Triple Standard Definition"),
+            Pair("三屏 4096 × 768", "Triple 4096 x 768"),
+            Pair("三屏 5760 × 1080", "Triple 5760 x 1080"),
+            Pair("三屏 7680 × 1440", "Triple 7680 x 1440"),
+            Pair("三屏 11520 × 2160", "Triple 11520 x 2160"),
+            Pair("竖屏·标清", "Portrait Standard Definition"),
+            Pair("竖屏 720 × 1280", "Portrait 720 x 1280"),
+            Pair("竖屏 1080 × 1920", "Portrait 1080 x 1920"),
+            Pair("竖屏 1440 × 2560", "Portrait 1440 x 2560"),
+            Pair("竖屏 2160 × 3840", "Portrait 2160 x 3840"),
+            Pair("其他分辨率", "Other resolution"),
+            Pair("动态分辨率", "Dynamic resolution"),
+        )
+        private val GENRE_OPTIONS = arrayOf(
+            Pair("抽象", "Abstract"),
+            Pair("动物", "Animal"),
+            Pair("动漫", "Anime"),
+            Pair("卡通", "Cartoon"),
+            Pair("CGI", "CGI"),
+            Pair("赛博朋克", "Cyberpunk"),
+            Pair("奇幻", "Fantasy"),
+            Pair("游戏", "Game"),
+            Pair("女性", "Girls"),
+            Pair("男性", "Guys"),
+            Pair("风景", "Landscape"),
+            Pair("中世纪", "Medieval"),
+            Pair("梗图", "Memes"),
+            Pair("MMD", "MMD"),
+            Pair("音乐", "Music"),
+            Pair("自然", "Nature"),
+            Pair("像素", "Pixel art"),
+            Pair("放松", "Relaxing"),
+            Pair("复古", "Retro"),
+            Pair("科幻", "Sci-Fi"),
+            Pair("体育", "Sports"),
+            Pair("科技", "Technology"),
+            Pair("影视", "Television"),
+            Pair("载具", "Vehicle"),
+            Pair("未指定", "Unspecified"),
+        )
+        private val FEATURE_OPTIONS = arrayOf(
+            Pair("已批准", "Approved"),
+            Pair("音频响应", "Audio responsive"),
+            Pair("3D", "3D"),
+            Pair("可自定义", "Customizable"),
+            Pair("骨骼变形", "Puppet Warp"),
+            Pair("HDR", "HDR"),
+            Pair("媒体集成", "Media Integration"),
+            Pair("用户快捷键", "User Shortcut"),
+            Pair("视频纹理", "Video Texture"),
+            Pair("素材包", "Asset Pack"),
+        )
     }
 }
