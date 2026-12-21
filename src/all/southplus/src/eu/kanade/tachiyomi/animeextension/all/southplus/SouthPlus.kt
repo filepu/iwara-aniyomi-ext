@@ -20,6 +20,7 @@ import keiyoushi.source.AniSource
 import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.applicationContext
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -33,6 +34,10 @@ import okhttp3.Response
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 /**
@@ -42,9 +47,9 @@ import java.util.concurrent.TimeUnit
  * - 论坛板块需要会员登录。登录态由 Aniyomi 的 WebView 与扩展共享 CookieManager：
  *   在 WebView 打开南+ 并登录，再回来刷新即可。
  * - 站点会把登录会话和 User-Agent 绑定，所以请求必须使用与内置 WebView 相同的 UA。
- * - 顶部「热门 / 最近更新」分别读取免空资源区各子版块近一周的回复/最后回复榜，再在本地做多路归并。
- *   站点的空关键词全站搜索会被茶馆等版块占满，资源区结果很少，翻到空页还会触发「没有结果」；
- *   逐子版块读取既能避免空页，也能真正拿到整周的资源区列表。
+ * - 顶部「热门 / 最近更新」读取免空资源区各子版块按发帖时间排列的主题，只保留近一周内新发布的帖子，
+ *   再在本地按回复数 / 最后回复时间排序。不按「最后回复」筛选，避免老帖被顶起来就混进榜单；
+ *   逐子版块读取也不会出现全站搜索过滤后整页为空的问题。
  * - 列表封面走本机图片代理：列表先返回，由 Aniyomi 的图片加载器按需访问代理，
  *   代理再异步读取帖子首图并回传，因此信息流不用等 50 个详情页。
  */
@@ -118,7 +123,7 @@ class SouthPlus(
         .set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
-        AnimeFilter.Header("热门/最近更新 = 免空资源区各子版块近一周榜单合并（回复/最后回复排序，不含置顶）；搜索页选免空/网赚资源区时也会合并筛选其子版块。"),
+        AnimeFilter.Header("热门/最近更新 = 免空资源区各子版块近一周新发布的主题，热门按回复数、最近更新按最后回复排序；搜索页选免空/网赚资源区时也会合并筛选其子版块。"),
         BoardFilter(),
         SortFilter(),
         TimeFilter(),
@@ -199,8 +204,9 @@ class SouthPlus(
     }
 
     /**
-     * 热门/最近更新：分别抓取免空资源区各子版块近一周的榜单，再按回复数或最后回复时间归并。
-     * 这样不会因为全站搜索里茶馆/求物占绝大多数而出现整页被筛空的情况。
+     * 热门/最近更新：逐个子版块读取按发帖时间排序的主题，保留近一周内新发布的帖子，
+     * 再按回复数或最后回复时间排序。这样不会把被顶起来的老帖算进来，
+     * 也不会因为全站搜索里茶馆/求物占绝大多数而出现整页被筛空的情况。
      */
     private suspend fun resourceFeedPage(page: Int, sort: String): AnimesPage = feedMutex.withLock {
         val key = "resource-$sort"
@@ -212,10 +218,7 @@ class SouthPlus(
         feedPageFromSession(session, page)
     }
 
-    private fun newFeedSession(sort: String): FeedSession = FeedSession(
-        sort = sort,
-        cursors = RESOURCE_FEED_BOARDS.map { BoardFeedCursor(it) },
-    )
+    private fun newFeedSession(sort: String): FeedSession = FeedSession(sort)
 
     private fun rememberFeedSession(key: String, session: FeedSession) {
         if (feedSessions.size >= MAX_FEED_SESSIONS && !feedSessions.containsKey(key)) {
@@ -225,11 +228,8 @@ class SouthPlus(
     }
 
     private suspend fun feedPageFromSession(session: FeedSession, page: Int): AnimesPage {
+        ensureFeedLoaded(session)
         val end = page * PAGE_SIZE
-        while (session.items.size <= end) {
-            if (!appendFeedEntry(session)) break
-        }
-
         val start = (page - 1) * PAGE_SIZE
         if (start >= session.items.size) return AnimesPage(emptyList(), false)
         val items = session.items
@@ -238,52 +238,46 @@ class SouthPlus(
         return AnimesPage(items, session.items.size > end)
     }
 
-    private suspend fun appendFeedEntry(session: FeedSession): Boolean {
-        prepareFeedCursors(session)
-        val best = session.cursors
-            .filter { it.buffer.isNotEmpty() }
-            .maxWithOrNull(
-                Comparator { a, b ->
-                    compareFeedEntries(session.sort, a.buffer.first(), b.buffer.first())
-                },
-            )
-            ?: return false
-        session.items.add(best.buffer.removeFirst())
-        return true
+    private suspend fun ensureFeedLoaded(session: FeedSession) {
+        if (session.loaded) return
+        val cutoff = feedCutoffDate()
+        val entries = coroutineScope {
+            RESOURCE_FEED_BOARDS.map { board ->
+                async { collectBoardFeed(board, cutoff) }
+            }
+        }.awaitAll().flatten()
+
+        for (entry in entries.sortedWith { a, b -> compareFeedEntries(session.sort, a, b) }) {
+            if (session.queuedTids.add(entry.tid)) session.items.add(entry)
+        }
+        session.loaded = true
     }
 
     /**
-     * 每个版块的置顶帖固定排在最前面，会打断「按回复数/最后回复」的全局顺序；
-     * 这些置顶行一律不参与归并，和全站搜索原本不含置顶帖的行为保持一致。
+     * 按发帖时间顺序翻版块，直到这一页的普通主题已经早于一周前。
+     * 置顶主题（headtopic_1/2/3）不按时间排序，其中 2/3 是公告，直接跳过；
+     * 1 仍然可能是正常的近一周新帖，只按发帖日期过滤，不参与「是否翻到底」的判断。
      */
-    private suspend fun prepareFeedCursors(session: FeedSession) {
-        while (true) {
-            val pending = session.cursors.filter { !it.exhausted && it.buffer.isEmpty() }
-            if (pending.isEmpty()) return
-
-            val documents = coroutineScope {
-                pending.map { cursor ->
-                    async { getDocument(boardFeedUrl(cursor.board.id, session.sort, cursor.nextPage)) }
-                }
-            }.map { it.await() }
-
-            pending.forEachIndexed { index, cursor ->
-                val currentPage = cursor.nextPage
-                val document = documents[index]
-                cursor.maxPage = maxOf(
-                    cursor.maxPage,
-                    currentPage,
-                    parseBoardMaxPage(document, cursor.board.id),
-                )
-                for (entry in parseFeedRows(document, cursor.board)) {
-                    if (session.queuedTids.add(entry.tid)) {
-                        cursor.buffer.addLast(entry)
-                    }
-                }
-                if (currentPage >= cursor.maxPage) cursor.exhausted = true
-                cursor.nextPage = currentPage + 1
-            }
+    private suspend fun collectBoardFeed(board: FeedBoard, cutoff: String): List<FeedEntry> {
+        val result = ArrayList<FeedEntry>()
+        var page = 1
+        while (page <= MAX_FEED_PAGES_PER_BOARD) {
+            val document = getDocument(boardDateUrl(board.id, page))
+            val entries = parseFeedRows(document, board)
+            result += entries.filter { it.postDate >= cutoff }
+            val normalDates = entries.filterNot { it.highlighted }.map { it.postDate }
+            val stopDates = normalDates.ifEmpty { entries.map { it.postDate } }
+            val maxPage = parseBoardMaxPage(document, board.id)
+            if (page >= maxPage || stopDates.isEmpty() || stopDates.min() < cutoff) break
+            page++
         }
+        return result
+    }
+
+    private fun feedCutoffDate(): String {
+        val format = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        format.timeZone = TimeZone.getTimeZone("Asia/Shanghai")
+        return format.format(Date(System.currentTimeMillis() - FEED_WINDOW_MS))
     }
 
     private suspend fun filteredSearchPage(
@@ -406,7 +400,7 @@ class SouthPlus(
         val result = ArrayList<FeedEntry>()
         val seen = HashSet<String>()
         for (row in document.select("tr.tr3")) {
-            if (row.selectFirst("img[src*='headtopic_']") != null) continue
+            if (row.selectFirst("img[src*='headtopic_2'], img[src*='headtopic_3']") != null) continue
 
             val link = row.selectFirst("h3 a[href*='read.php?tid-']")
                 ?: row.select("th a[href*='read.php?tid-']")
@@ -419,6 +413,13 @@ class SouthPlus(
                 ?.text()
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
+            val postDate = row.selectFirst("a[href*='u.php'][href*='show-uid']")
+                ?.parent()
+                ?.selectFirst("div.f10.gray2")
+                ?.text()
+                ?.trim()
+                ?.let { DATE_REGEX.find(it)?.value }
+                ?: continue
             val counts = row.selectFirst("td.tal.y-style.f10")
                 ?.text()
                 .orEmpty()
@@ -444,6 +445,8 @@ class SouthPlus(
                     },
                     replies = replies,
                     lastPost = lastPost,
+                    postDate = postDate,
+                    highlighted = row.selectFirst("img[src*='headtopic_1']") != null,
                 ),
             )
         }
@@ -791,11 +794,17 @@ class SouthPlus(
 
     private fun compareFeedEntries(sort: String, a: FeedEntry, b: FeedEntry): Int {
         val primary = if (sort == "replies") {
-            a.replies.compareTo(b.replies)
+            b.replies.compareTo(a.replies)
         } else {
-            a.lastPost.compareTo(b.lastPost)
+            b.lastPost.compareTo(a.lastPost)
         }
-        return if (primary != 0) primary else a.tid.compareTo(b.tid)
+        if (primary != 0) return primary
+        val secondary = if (sort == "replies") {
+            b.lastPost.compareTo(a.lastPost)
+        } else {
+            b.replies.compareTo(a.replies)
+        }
+        return if (secondary != 0) secondary else a.tid.compareTo(b.tid)
     }
 
     private fun sortOf(filters: AnimeFilterList): String =
@@ -810,8 +819,8 @@ class SouthPlus(
     private fun boardUrl(board: Int, sort: String, page: Int): String =
         "$baseUrl/thread.php?fid-$board-orderway-$sort-page-$page.html"
 
-    private fun boardFeedUrl(board: Int, sort: String, page: Int): String =
-        "$baseUrl/thread.php?fid-$board-orderway-$sort-asc-desc-search-$FEED_DAYS-page-$page.html"
+    private fun boardDateUrl(board: Int, page: Int): String =
+        "$baseUrl/thread.php?fid-$board-orderway-postdate-asc-desc-page-$page.html"
 
     private fun threadUrl(id: String): String = "$baseUrl/read.php?tid-$id.html"
 
@@ -822,21 +831,16 @@ class SouthPlus(
         val anime: SAnime,
         val replies: Int,
         val lastPost: String,
+        val postDate: String,
+        val highlighted: Boolean,
     )
-
-    private class BoardFeedCursor(val board: FeedBoard) {
-        var nextPage = 1
-        var maxPage = 1
-        var exhausted = false
-        val buffer = ArrayDeque<FeedEntry>()
-    }
 
     private class FeedSession(
         val sort: String,
-        val cursors: List<BoardFeedCursor>,
     ) {
         val items = ArrayList<FeedEntry>()
         val queuedTids = HashSet<String>()
+        var loaded = false
     }
 
     private class FilteredSearchSession(
@@ -870,7 +874,8 @@ class SouthPlus(
         private const val DESCRIPTION_LIMIT = 2500
         private const val MAX_PREVIEWS = 80
         private const val RESOURCE_BOARD = 13
-        private const val FEED_DAYS = "7"
+        private const val FEED_WINDOW_MS = 7L * 24 * 60 * 60 * 1000
+        private const val MAX_FEED_PAGES_PER_BOARD = 10
         private const val PAGE_SIZE = 50
         private const val SEARCH_INTERVAL_MS = 10_500L
         private const val MAX_SEARCH_SESSIONS = 12
@@ -891,6 +896,7 @@ class SouthPlus(
         private val PAGE_QUERY_REGEX = Regex("[?&]page=(\\d+)")
         private val SEARCH_PAGE_REGEX = Regex("-page-(\\d+)\\.html")
         private val COUNTS_REGEX = Regex("(\\d+)\\s*/\\s*(\\d+)")
+        private val DATE_REGEX = Regex("\\d{4}-\\d{2}-\\d{2}")
         private val LAST_POST_REGEX = Regex("\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}")
         private val VIDEO_REGEX = Regex("""\.(?:mp4|webm|m3u8)(?:[?#].*)?$""", RegexOption.IGNORE_CASE)
         private val AUTHOR_LINK_LABELS = setOf("作者资料", "发送短消息", "加为好友", "使用道具")
