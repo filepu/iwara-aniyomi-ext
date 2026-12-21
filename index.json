@@ -155,10 +155,10 @@
   {
     "name": "Aniyomi: WallpaperEngine",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.we",
-    "apk": "aniyomi-all.we-v16.5.apk",
+    "apk": "aniyomi-all.we-v16.6.apk",
     "lang": "all",
-    "code": 5,
-    "version": "16.5",
+    "code": 6,
+    "version": "16.6",
     "nsfw": 1,
     "sources": [
       {
