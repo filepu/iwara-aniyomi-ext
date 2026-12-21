@@ -49,7 +49,7 @@ import java.util.concurrent.TimeUnit
  * - 站点会把登录会话和 User-Agent 绑定，所以请求必须使用与内置 WebView 相同的 UA。
  * - 顶部「热门 / 最近更新」读取免空 + 网赚资源区各子版块按发帖时间排列的主题，只保留近一周内新发布的帖子，
  *   再在本地按回复数 / 最后回复时间排序。不按「最后回复」筛选，避免老帖被顶起来就混进榜单；
- *   逐子版块读取也不会出现全站搜索过滤后整页为空的问题。
+ *   逐子版块读取也不会出现全站搜索过滤后整页为空的问题。网赚区发帖量很大，只取每个子版块最新 2 页。
  * - 列表封面走本机图片代理：列表先返回，由 Aniyomi 的图片加载器按需访问代理，
  *   代理再异步读取帖子首图并回传，因此信息流不用等 50 个详情页。
  */
@@ -123,7 +123,7 @@ class SouthPlus(
         .set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
-        AnimeFilter.Header("热门/最近更新 = 免空+网赚资源区各子版块近期新帖（每个子版块取最新约 2 页，只保留近一周内发布），热门按回复数、最近更新按最后回复排序；搜索页选免空/网赚资源区时也会合并筛选其子版块。"),
+        AnimeFilter.Header("热门/最近更新 = 免空资源区各子版块近一周新帖 + 网赚资源区各子版块最新约 2 页（都按回复数/最后回复排序，不含被顶起来的老帖）；搜索页选免空/网赚资源区时也会合并筛选其子版块。"),
         BoardFilter(),
         SortFilter(),
         TimeFilter(),
@@ -207,7 +207,7 @@ class SouthPlus(
      * 热门/最近更新：逐个子版块读取按发帖时间排序的主题，保留近一周内新发布的帖子，
      * 再按回复数或最后回复时间排序。这样不会把被顶起来的老帖算进来，
      * 也不会因为全站搜索里茶馆/求物占绝大多数而出现整页被筛空的情况。
-     * 网赚区发帖量很大，每个子版块最多翻 2 页，避免一次刷新请求几十页。
+     * 免空区最多翻 10 页以覆盖完整一周；网赚区发帖量很大，每个子版块最多翻 2 页，避免一次刷新请求几十页。
      */
     private suspend fun resourceFeedPage(page: Int, sort: String): AnimesPage = feedMutex.withLock {
         val key = "resource-$sort"
@@ -262,7 +262,7 @@ class SouthPlus(
     private suspend fun collectBoardFeed(board: FeedBoard, cutoff: String): List<FeedEntry> {
         val result = ArrayList<FeedEntry>()
         var page = 1
-        while (page <= MAX_FEED_PAGES_PER_BOARD) {
+        while (page <= board.maxPages) {
             val document = getDocument(boardDateUrl(board.id, page))
             val entries = parseFeedRows(document, board)
             result += entries.filter { it.postDate >= cutoff }
@@ -825,7 +825,7 @@ class SouthPlus(
 
     private fun threadUrl(id: String): String = "$baseUrl/read.php?tid-$id.html"
 
-    private data class FeedBoard(val id: Int, val name: String)
+    private data class FeedBoard(val id: Int, val name: String, val maxPages: Int)
 
     private data class FeedEntry(
         val tid: String,
@@ -876,8 +876,9 @@ class SouthPlus(
         private const val MAX_PREVIEWS = 80
         private const val RESOURCE_BOARD = 13
         private const val FEED_WINDOW_MS = 7L * 24 * 60 * 60 * 1000
-        // 每个子版块最多翻 2 页；网赚区一周有上千个新帖，全量抓会一次请求几十页。
-        private const val MAX_FEED_PAGES_PER_BOARD = 2
+        private const val FEED_PAGES_PER_BOARD = 10
+        // 网赚区一周有上千个新帖，全量抓会一次请求几十页，只取最新 2 页。
+        private const val NET_FEED_PAGES_PER_BOARD = 2
         private const val PAGE_SIZE = 50
         private const val SEARCH_INTERVAL_MS = 10_500L
         private const val MAX_SEARCH_SESSIONS = 12
@@ -904,18 +905,18 @@ class SouthPlus(
         private val AUTHOR_LINK_LABELS = setOf("作者资料", "发送短消息", "加为好友", "使用道具")
 
         private val RESOURCE_FEED_BOARDS = listOf(
-            FeedBoard(14, "CG资源"),
-            FeedBoard(128, "同人音声"),
-            FeedBoard(4, "实用动画"),
-            FeedBoard(73, "高清里番"),
-            FeedBoard(5, "实用漫画"),
-            FeedBoard(6, "游戏资源"),
-            FeedBoard(201, "COSPLAY"),
-            FeedBoard(221, "GALGAME汉化区"),
-            FeedBoard(171, "网赚·CG资源"),
-            FeedBoard(172, "网赚·实用动画"),
-            FeedBoard(173, "网赚·实用漫画"),
-            FeedBoard(174, "网赚·游戏资源"),
+            FeedBoard(14, "CG资源", FEED_PAGES_PER_BOARD),
+            FeedBoard(128, "同人音声", FEED_PAGES_PER_BOARD),
+            FeedBoard(4, "实用动画", FEED_PAGES_PER_BOARD),
+            FeedBoard(73, "高清里番", FEED_PAGES_PER_BOARD),
+            FeedBoard(5, "实用漫画", FEED_PAGES_PER_BOARD),
+            FeedBoard(6, "游戏资源", FEED_PAGES_PER_BOARD),
+            FeedBoard(201, "COSPLAY", FEED_PAGES_PER_BOARD),
+            FeedBoard(221, "GALGAME汉化区", FEED_PAGES_PER_BOARD),
+            FeedBoard(171, "网赚·CG资源", NET_FEED_PAGES_PER_BOARD),
+            FeedBoard(172, "网赚·实用动画", NET_FEED_PAGES_PER_BOARD),
+            FeedBoard(173, "网赚·实用漫画", NET_FEED_PAGES_PER_BOARD),
+            FeedBoard(174, "网赚·游戏资源", NET_FEED_PAGES_PER_BOARD),
         )
 
         private val RESOURCE_BOARD_IDS = setOf(
