@@ -18,6 +18,9 @@ import keiyoushi.network.post
 import keiyoushi.source.AniSource
 import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.applicationContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.CacheControl
 import okhttp3.FormBody
 import okhttp3.Headers
@@ -32,6 +35,7 @@ import org.jsoup.nodes.Element
  * - 论坛板块需要会员登录。登录态由 Aniyomi 的 WebView 与扩展共享 CookieManager：
  *   在 WebView 打开南+ 并登录，再回来刷新即可。
  * - 站点会把登录会话和 User-Agent 绑定，所以请求必须使用与内置 WebView 相同的 UA。
+ * - 顶部「热门 / 最近更新」只取免空资源区近一周的空关键词搜索结果，分别按回复数和最后回复排序。
  */
 @Source
 class SouthPlus(
@@ -55,8 +59,10 @@ class SouthPlus(
             .build()
     }
 
-    private var lastSearchKey: String? = null
-    private var searchPagePrefix: String? = null
+    /** 每次新的搜索都会生成独立的 sid，按条件分开保存，避免顶部 tab 和搜索页互相覆盖。 */
+    private val searchSessions = mutableMapOf<String, String>()
+    private val searchMutex = Mutex()
+    private var lastSearchAt = 0L
 
     // ============================== 列表 ==============================
 
@@ -67,21 +73,17 @@ class SouthPlus(
         .set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
-        AnimeFilter.Header("热门/最新是南+全站动态；搜索可用板块、排序和时间筛选。"),
+        AnimeFilter.Header("热门/最近更新 = 免空资源区近一周的空关键词搜索（回复/最后回复排序）；搜索页可自选板块、关键词和时间。"),
         BoardFilter(),
         SortFilter(),
         TimeFilter(),
     )
 
-    override suspend fun getPopularAnime(page: Int): AnimesPage {
-        if (page > 1) return AnimesPage(emptyList(), false)
-        return AnimesPage(parseThreadRows(getDocument(search2Url("replies"))), false)
-    }
+    override suspend fun getPopularAnime(page: Int): AnimesPage =
+        searchPage(page, "", RESOURCE_BOARD, RESOURCE_TIME, "replies")
 
-    override suspend fun getLatestUpdates(page: Int): AnimesPage {
-        if (page > 1) return AnimesPage(emptyList(), false)
-        return AnimesPage(parseThreadRows(getDocument(search2Url("postdate"))), false)
-    }
+    override suspend fun getLatestUpdates(page: Int): AnimesPage =
+        searchPage(page, "", RESOURCE_BOARD, RESOURCE_TIME, "lastpost")
 
     override suspend fun getSearchAnime(
         page: Int,
@@ -116,8 +118,6 @@ class SouthPlus(
     ): AnimesPage {
         val key = "$keyword\u0000$board\u0000$time\u0000$sort"
         val document = if (page <= 1) {
-            lastSearchKey = key
-            searchPagePrefix = null
             val form = FormBody.Builder()
                 .add("step", "2")
                 .add("keyword", keyword)
@@ -129,18 +129,31 @@ class SouthPlus(
                 .add("asc", "DESC")
                 .add("submit", "提 交")
                 .build()
-            searchDocument(form)
+            submitSearch(key, form)
         } else {
-            if (lastSearchKey != key) {
-                throw Exception("南+：搜索会话已过期，请返回第一页重新搜索。")
-            }
-            val prefix = searchPagePrefix
+            val prefix = searchSessions[key]
                 ?: throw Exception("南+：搜索会话已过期，请返回第一页重新搜索。")
             getDocument("$prefix$page.html", searchHeaders)
         }
 
-        val maxPage = parseSearchPagination(document)
-        return AnimesPage(parseThreadRows(document), page < maxPage)
+        val pagination = parseSearchPagination(document)
+        pagination.prefix?.let {
+            if (searchSessions.size >= MAX_SEARCH_SESSIONS && !searchSessions.containsKey(key)) {
+                searchSessions.keys.firstOrNull()?.let { searchSessions.remove(it) }
+            }
+            searchSessions[key] = it
+        }
+        return AnimesPage(parseThreadRows(document), page < pagination.maxPage)
+    }
+
+    private suspend fun submitSearch(key: String, form: FormBody): Document = searchMutex.withLock {
+        val wait = SEARCH_INTERVAL_MS - (System.currentTimeMillis() - lastSearchAt)
+        if (wait > 0) delay(wait)
+        val document = searchDocument(form)
+        lastSearchAt = System.currentTimeMillis()
+        // 第一页之后的 URL 需要 sid 前缀；先清掉旧值，等解析分页时写入。
+        searchSessions.remove(key)
+        document
     }
 
     private fun parseThreadRows(document: Document): List<SAnime> {
@@ -327,6 +340,9 @@ class SouthPlus(
         if (text.contains("10秒内只能进行一次搜索")) {
             throw Exception("南+：搜索太频繁，站点限制每 10 秒只能搜索一次，稍后再试。")
         }
+        if (text.contains("不能使用搜索功能")) {
+            throw Exception("南+：当前账号没有搜索权限，无法加载热门/最近更新，也无法使用搜索筛选。")
+        }
         if (text.contains("您没有权限") || text.contains("只有注册会员才能进入")) {
             throw Exception("南+：当前账号无权访问这个板块或帖子。")
         }
@@ -420,22 +436,25 @@ class SouthPlus(
             .trim()
     }
 
-    private fun parseSearchPagination(document: Document): Int {
+    private data class SearchPagination(val maxPage: Int, val prefix: String?)
+
+    private fun parseSearchPagination(document: Document): SearchPagination {
         var maxPage = 0
+        var prefix: String? = null
         for (link in document.select("a[href*='search.php'][href*='-page-']")) {
             val href = link.absUrl("href").ifBlank { link.attr("href") }
             val page = SEARCH_PAGE_REGEX.find(href)?.groupValues?.get(1)?.toIntOrNull() ?: continue
             if (page > maxPage) maxPage = page
-            if (searchPagePrefix == null) {
+            if (prefix == null) {
                 val marker = href.indexOf("-page-")
                 if (marker > 0) {
                     val pageStart = marker + "-page-".length
                     val pageEnd = href.indexOf(".html", pageStart)
-                    if (pageEnd > pageStart) searchPagePrefix = href.substring(0, pageStart)
+                    if (pageEnd > pageStart) prefix = href.substring(0, pageStart)
                 }
             }
         }
-        return maxPage
+        return SearchPagination(maxPage, prefix)
     }
 
     private fun hasNextBoardPage(document: Document, board: Int, page: Int): Boolean {
@@ -485,6 +504,10 @@ class SouthPlus(
                 "Chrome/131.0.0.0 Mobile Safari/537.36"
         private const val DESCRIPTION_LIMIT = 2500
         private const val MAX_PREVIEWS = 80
+        private const val RESOURCE_BOARD = 13
+        private const val RESOURCE_TIME = "604800"
+        private const val SEARCH_INTERVAL_MS = 10_500L
+        private const val MAX_SEARCH_SESSIONS = 12
 
         private const val LOGIN_MESSAGE =
             "南+：还没有登录。请点右上角在 WebView 打开南+并登录（扩展会共用该登录状态），然后回来刷新。"
