@@ -1,9 +1,16 @@
 package eu.kanade.tachiyomi.animeextension.all.zodgame
 
+import android.app.AlertDialog
+import android.os.Handler
+import android.os.Looper
 import android.text.Html
 import android.webkit.CookieManager
 import android.webkit.WebSettings
+import android.widget.Toast
 import aniyomi.lib.imgserver.ImageServerManager
+import androidx.preference.Preference
+import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimeUpdateStrategy
@@ -17,20 +24,26 @@ import keiyoushi.annotation.Source
 import keiyoushi.network.get
 import keiyoushi.source.AniSource
 import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.addSwitchPreference
 import keiyoushi.utils.applicationContext
+import keiyoushi.utils.delegate
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import okhttp3.CacheControl
+import okhttp3.FormBody
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -46,6 +59,8 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * ZodGame 论坛只读浏览源。
@@ -53,6 +68,7 @@ import java.util.concurrent.TimeUnit
  * - 「热门 / 最近更新」把所有资源相关版块按发帖时间翻到一周前，只保留新发布的主题，
  *   再在本地按回复数 / 最后回复时间排序；高流量版块最多取最新 3 页，避免刷新一次抓取几十页。
  * - 搜索和版块浏览使用 Discuz 的移动端 JSON 接口，比解析桌面 HTML 更快也更稳定。
+ * - 支持每日自动签到和设置页手动签到；使用 WebView 的登录状态，不保存账号密码。
  * - 登录态与 Cloudflare 验证由 Aniyomi 的 WebView 共享；在 WebView 里打开 zodgame.xyz
  *   登录后回来刷新即可。站点会把会话和 User-Agent 绑定，所以请求必须使用 WebView 的 UA。
  * - 帖子右侧「在 WebView 打开」可查看附件、网盘链接、付费或需回复的隐藏内容。
@@ -62,11 +78,21 @@ import java.util.concurrent.TimeUnit
 class ZodGame(
     override val lang: String,
     override val id: Long,
-) : AniSource() {
+) : AniSource(),
+    ConfigurableAnimeSource {
 
     override val name = "ZodGame"
     override val baseUrl = "https://zodgame.xyz"
     override val supportsLatest = true
+
+    private val preferences by getPreferencesLazy()
+    private val autoSignPref by preferences.delegate(PREF_AUTO_SIGN, true)
+    private var lastSignPref by preferences.delegate(PREF_LAST_SIGN, 0L)
+    private var signStatusPref by preferences.delegate(PREF_SIGN_STATUS, "")
+    private var signDetailPref by preferences.delegate(PREF_SIGN_DETAIL, "")
+    private var signStatusPreference: Preference? = null
+    private val signRunning = AtomicBoolean(false)
+    private val signLock = Any()
 
     /** ZodGame 会把登录会话与 WebView 的 UA 绑定，默认 UA 从系统 WebView 获取。 */
     private val webViewUserAgent: String by lazy {
@@ -113,6 +139,12 @@ class ZodGame(
             .build()
     }
 
+    private val signHeaders: Headers by lazy {
+        headers.newBuilder()
+            .set("Referer", "$baseUrl/plugin.php?id=dsu_paulsign:sign&mobile=no")
+            .build()
+    }
+
     private val boardIcons = ConcurrentHashMap<Int, String>()
     private val searchSessions = ConcurrentHashMap<String, SearchSession>()
 
@@ -142,17 +174,58 @@ class ZodGame(
         TimeFilter(),
     )
 
-    override suspend fun getPopularAnime(page: Int): AnimesPage =
-        resourceFeedPage(page, "replies")
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        screen.addSwitchPreference(
+            key = PREF_AUTO_SIGN,
+            default = true,
+            title = "自动签到",
+            summary = "每天第一次刷列表时自动签到（使用 Aniyomi WebView 里的登录状态）",
+        )
+        screen.addPreference(
+            Preference(screen.context).apply {
+                title = "立即签到"
+                summary = "手动签到一次，结果会弹提示"
+                setOnPreferenceClickListener {
+                    signNow()
+                    true
+                }
+            },
+        )
+        val statusPreference = Preference(screen.context).apply {
+            title = "上次签到结果"
+            summary = signStatusPref.ifBlank { "还没有签到记录" }
+            setOnPreferenceClickListener {
+                val detail = signDetailPref.ifBlank {
+                    signStatusPref.ifBlank { "还没有签到记录" }
+                }
+                AlertDialog.Builder(screen.context)
+                    .setTitle("上次签到结果")
+                    .setMessage(detail)
+                    .setPositiveButton("关闭", null)
+                    .show()
+                true
+            }
+        }
+        signStatusPreference = statusPreference
+        screen.addPreference(statusPreference)
+    }
 
-    override suspend fun getLatestUpdates(page: Int): AnimesPage =
-        resourceFeedPage(page, "lastpost")
+    override suspend fun getPopularAnime(page: Int): AnimesPage {
+        if (page <= 1) maybeDailySign()
+        return resourceFeedPage(page, "replies")
+    }
+
+    override suspend fun getLatestUpdates(page: Int): AnimesPage {
+        if (page <= 1) maybeDailySign()
+        return resourceFeedPage(page, "lastpost")
+    }
 
     override suspend fun getSearchAnime(
         page: Int,
         query: String,
         filters: AnimeFilterList,
     ): AnimesPage {
+        if (page <= 1) maybeDailySign()
         val board = boardOf(filters)
         val sort = sortOf(filters)
         val time = timeOf(filters)
@@ -226,7 +299,13 @@ class ZodGame(
             }
 
             val oldest = normal.mapNotNull { it.dbdateline?.toLongOrNull() }.minOrNull() ?: break
-            if (oldest < cutoff || normal.size < board.tpp) break
+            val total = variables.forum?.threads?.toLongOrNull() ?: 0L
+            val noMorePages = if (total > 0L) {
+                page.toLong() * board.tpp >= total
+            } else {
+                normal.size < board.tpp
+            }
+            if (oldest < cutoff || noMorePages) break
             page++
         }
         return result
@@ -284,9 +363,11 @@ class ZodGame(
             ?: BOARD_NAMES_BY_ID[boardId]
             ?: "ZodGame"
         val icon = iconUrl(forum?.icon)
-        val items = variables.forum_threadlist.mapNotNull { thread ->
-            thread.toListAnime(boardId, boardName, icon)
-        }
+        val items = variables.forum_threadlist
+            .filter { (it.displayorder ?: "0") == "0" }
+            .mapNotNull { thread ->
+                thread.toListAnime(boardId, boardName, icon)
+            }
         val total = forum?.threads?.toIntOrNull() ?: 0
         val hasNext = items.isNotEmpty() &&
             (if (total > 0) page * BOARD_PAGE_SIZE < total else items.size >= BOARD_PAGE_SIZE)
@@ -477,6 +558,197 @@ class ZodGame(
             .addQueryParameter("srchfid[]", if (board == 0) "all" else board.toString())
             .build()
             .toString()
+
+    // ============================== 签到 ==============================
+
+    private suspend fun maybeDailySign() {
+        if (!autoSignPref) return
+        if (!hasLoginCookie()) return
+        if (lastSignPref >= todayKey()) return
+        if (!signRunning.compareAndSet(false, true)) return
+
+        try {
+            val result = try {
+                withContext(Dispatchers.IO) { performSign() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                SignResult(false, e.message ?: "网络异常")
+            }
+            handleSignResult(result, manual = false)
+        } finally {
+            signRunning.set(false)
+        }
+    }
+
+    private fun signNow() {
+        if (!signRunning.compareAndSet(false, true)) {
+            toast("正在签到…")
+            return
+        }
+        toast("正在签到…")
+        Thread {
+            try {
+                val result = try {
+                    performSign()
+                } catch (e: Exception) {
+                    SignResult(false, e.message ?: "网络异常")
+                }
+                handleSignResult(result, manual = true)
+            } finally {
+                signRunning.set(false)
+            }
+        }.start()
+    }
+
+    private fun handleSignResult(result: SignResult, manual: Boolean) {
+        val short = (if (result.success) "成功：" else "失败：") + result.message
+        val detail = buildString {
+            append("时间：").append(nowText()).append('\n')
+            append("结果：").append(short)
+            if (result.detail.isNotBlank()) append('\n').append(result.detail)
+        }
+        recordSignStatus(short, detail)
+
+        if (result.success) {
+            lastSignPref = todayKey()
+            toast("签到：${result.message}")
+        } else if (manual) {
+            toast("签到失败：${result.message}")
+        }
+    }
+
+    private fun performSign(): SignResult {
+        return synchronized(signLock) {
+            val page = try {
+            fetchSignPage()
+        } catch (e: Exception) {
+            return SignResult(false, e.message ?: "签到页请求失败")
+        }
+
+        val form = page.selectFirst("form#qiandao")
+        if (form == null) {
+            val text = page.text()
+            if (text.contains("今天已经签到") || text.contains("已经签到过了")) {
+                return SignResult(true, "今日已签到", "签到页显示今天已签到")
+            }
+            return SignResult(false, "找不到签到表单（可能未登录或站点改版）")
+        }
+
+        val formhash = form.selectFirst("input[name=formhash]")?.attr("value")?.trim().orEmpty()
+        if (formhash.isEmpty()) return SignResult(false, "签到表单缺少 formhash")
+        val action = form.absUrl("action").ifBlank { form.attr("action") }
+        if (action.isBlank()) return SignResult(false, "找不到签到提交地址")
+
+        val body = FormBody.Builder()
+            .add("formhash", formhash)
+            .add("qdxq", "kx")
+            .build()
+        val request = Request.Builder()
+            .url(withMobileNo(action))
+            .headers(signHeaders)
+            .post(body)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .build()
+        val postBody = try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw Exception("ZodGame：签到请求 HTTP ${response.code}")
+                }
+                response.body.string()
+            }
+        } catch (e: Exception) {
+            return SignResult(false, e.message ?: "签到请求失败")
+        }
+
+        val postDocument = Jsoup.parse(postBody, baseUrl)
+        val message = postDocument.selectFirst(".c")?.text()?.trim().orEmpty()
+        val postText = postDocument.text()
+        if (message.contains("签到成功") || message.contains("已经签到") ||
+            postText.contains("恭喜你签到成功")
+        ) {
+            return SignResult(
+                true,
+                message.ifEmpty { "签到成功" },
+                "签到接口返回：${message.ifEmpty { "签到成功" }}",
+            )
+        }
+
+        // 极少数情况下接口提示被主题改版，直接回签到页确认一次。
+        val after = runCatching { fetchSignPage() }.getOrNull()
+        if (after != null) {
+            val afterForm = after.selectFirst("form#qiandao")
+            val afterText = after.text()
+            if (afterForm == null &&
+                (afterText.contains("今天已经签到") || afterText.contains("已经签到过了"))
+            ) {
+                return SignResult(true, "今日已签到", "签到页显示今天已签到")
+            }
+        }
+            SignResult(false, message.ifBlank { "签到接口没有返回成功提示" })
+        }
+    }
+
+    private fun fetchSignPage(): Document {
+        val request = Request.Builder()
+            .url("$baseUrl/$SIGN_PAGE_PATH")
+            .headers(signHeaders)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .build()
+        client.newCall(request).execute().use { response ->
+            val body = response.body.string()
+            val document = Jsoup.parse(body, baseUrl)
+            if (!response.isSuccessful) {
+                if (isChallengePage(document)) throw Exception(CLOUDFLARE_MESSAGE)
+                throw Exception("ZodGame：签到页 HTTP ${response.code}")
+            }
+            checkPage(document)
+            return document
+        }
+    }
+
+    private fun withMobileNo(url: String): String = when {
+        url.contains("mobile=", ignoreCase = true) -> url
+        url.contains("?") -> "$url&mobile=no"
+        else -> "$url?mobile=no"
+    }
+
+    private fun hasLoginCookie(): Boolean {
+        val raw = runCatching { CookieManager.getInstance().getCookie("$baseUrl/") }
+            .getOrNull()
+            .orEmpty()
+        if (raw.isBlank()) return false
+        return raw.split(';').any { cookie ->
+            val name = cookie.substringBefore('=').trim()
+            name.endsWith("_auth") && cookie.substringAfter('=', "").isNotBlank()
+        }
+    }
+
+    private fun todayKey(): Long {
+        val format = SimpleDateFormat("yyyyMMdd", Locale.US)
+        format.timeZone = TimeZone.getTimeZone("Asia/Shanghai")
+        return format.format(Date()).toLong()
+    }
+
+    private fun nowText(): String {
+        val format = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        format.timeZone = TimeZone.getTimeZone("Asia/Shanghai")
+        return format.format(Date())
+    }
+
+    private fun recordSignStatus(short: String, detail: String) {
+        signStatusPref = short
+        signDetailPref = detail
+        Handler(Looper.getMainLooper()).post {
+            signStatusPreference?.summary = short
+        }
+    }
+
+    private fun toast(message: String) {
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+        }
+    }
 
     // ============================== 详情 / 剧集 ==============================
 
@@ -971,6 +1243,12 @@ class ZodGame(
 
     private class BoardUnavailableException(message: String) : Exception(message)
 
+    private data class SignResult(
+        val success: Boolean,
+        val message: String,
+        val detail: String = "",
+    )
+
     private class BoardFilter : AnimeFilter.Select<String>("版块", BOARD_NAMES)
 
     private class SortFilter : AnimeFilter.Select<String>("排序", SORT_NAMES)
@@ -979,6 +1257,11 @@ class ZodGame(
 
     companion object {
         private const val NAME = "ZodGame"
+        private const val SIGN_PAGE_PATH = "plugin.php?id=dsu_paulsign:sign&mobile=no"
+        private const val PREF_AUTO_SIGN = "auto_sign"
+        private const val PREF_LAST_SIGN = "last_sign_day"
+        private const val PREF_SIGN_STATUS = "sign_status"
+        private const val PREF_SIGN_DETAIL = "sign_detail"
         private const val FALLBACK_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/131.0.0.0 Mobile Safari/537.36"
