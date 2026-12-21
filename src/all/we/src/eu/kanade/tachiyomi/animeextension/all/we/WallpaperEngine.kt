@@ -120,7 +120,7 @@ class WallpaperEngine(
 
     private class TagCheckBox(label: String, val value: String) : AnimeFilter.CheckBox(label)
 
-    private class CheckBoxFilterList(
+    private open class CheckBoxFilterList(
         name: String,
         options: Array<Pair<String, String>>,
     ) : AnimeFilter.Group<AnimeFilter.CheckBox>(
