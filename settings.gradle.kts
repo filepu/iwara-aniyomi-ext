@@ -48,6 +48,9 @@ loadIndividualExtension("all", "asmrone")
 loadIndividualExtension("all", "civitai")
 loadIndividualExtension("all", "southplus")
 loadIndividualExtension("all", "zodgame")
+loadIndividualExtension("all", "pawchive")
+loadIndividualExtension("all", "kknow")
+loadIndividualExtension("all", "jiushengku")
 
 /**
  * ===================================== COMMON CONFIGURATION ======================================
