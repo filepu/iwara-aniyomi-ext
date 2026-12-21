@@ -5,7 +5,7 @@ plugins {
 }
 
 yuzono {
-    name = "玖生库"
+    name = "JiuShengKu"
     versionCode = 1
     contentWarning = ContentWarning.NSFW
     libVersion = "16"
