@@ -1,0 +1,1076 @@
+package eu.kanade.tachiyomi.animeextension.all.zodgame
+
+import android.text.Html
+import android.webkit.CookieManager
+import android.webkit.WebSettings
+import aniyomi.lib.imgserver.ImageServerManager
+import eu.kanade.tachiyomi.animesource.model.AnimeFilter
+import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+import eu.kanade.tachiyomi.animesource.model.AnimeUpdateStrategy
+import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.SAnime
+import eu.kanade.tachiyomi.animesource.model.SEpisode
+import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.applicationContext
+import keiyoushi.utils.parseAs
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import okhttp3.CacheControl
+import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+
+/**
+ * ZodGame 论坛只读浏览源。
+ *
+ * - 「热门 / 最近更新」把所有资源相关版块按发帖时间翻到一周前，只保留新发布的主题，
+ *   再在本地按回复数 / 最后回复时间排序；高流量版块最多取最新 3 页，避免刷新一次抓取几十页。
+ * - 搜索和版块浏览使用 Discuz 的移动端 JSON 接口，比解析桌面 HTML 更快也更稳定。
+ * - 登录态与 Cloudflare 验证由 Aniyomi 的 WebView 共享；在 WebView 里打开 zodgame.xyz
+ *   登录后回来刷新即可。站点会把会话和 User-Agent 绑定，所以请求必须使用 WebView 的 UA。
+ * - 帖子右侧「在 WebView 打开」可查看附件、网盘链接、付费或需回复的隐藏内容。
+ * - 首帖图片 / GIF 会列在剧集里；列表封面由本机图片代理异步解析首帖首图。
+ */
+@Source
+class ZodGame(
+    override val lang: String,
+    override val id: Long,
+) : AniSource() {
+
+    override val name = "ZodGame"
+    override val baseUrl = "https://zodgame.xyz"
+    override val supportsLatest = true
+
+    /** ZodGame 会把登录会话与 WebView 的 UA 绑定，默认 UA 从系统 WebView 获取。 */
+    private val webViewUserAgent: String by lazy {
+        runCatching { WebSettings.getDefaultUserAgent(applicationContext) }
+            .getOrDefault(FALLBACK_USER_AGENT)
+    }
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+    private val imageClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .callTimeout(IMAGE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /**
+     * 列表封面先返回本机 URL，由 Coil 按需加载；
+     * 代理读取帖子 JSON，取首帖第一张图并回传，避免信息流等 50 个详情页。
+     */
+    private val imageServer by lazy {
+        ImageServerManager(
+            client = imageClient,
+            userAgent = webViewUserAgent,
+            referer = "$baseUrl/",
+            preferredPort = COVER_PORT,
+            maxCacheEntries = 16,
+            transform = ::coverBytes,
+            validateRemote = {
+                it.startsWith("$baseUrl/api/mobile/index.php?version=4&module=viewthread&tid=")
+            },
+        )
+    }
+
+    init {
+        runCatching { imageServer.ensureStarted() }
+    }
+
+    private val searchHeaders: Headers by lazy {
+        headers.newBuilder()
+            .set("Referer", "$baseUrl/search.php?mod=forum&mobile=no")
+            .build()
+    }
+
+    private val boardIcons = ConcurrentHashMap<Int, String>()
+    private val searchSessions = ConcurrentHashMap<String, SearchSession>()
+
+    private val searchMutex = Mutex()
+    private var lastSearchAt = 0L
+
+    /** 热门和最近更新共用一份周榜/最新帖，避免两个 tab 各抓一次。 */
+    private val feedMutex = Mutex()
+    private var feedPool: List<FeedEntry>? = null
+    private var feedLoadedAt = 0L
+
+    // ============================== 列表 ==============================
+
+    override fun headersBuilder(): Headers.Builder = super.headersBuilder()
+        .set("User-Agent", webViewUserAgent)
+        .set("Referer", "$baseUrl/")
+        .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+
+    override fun getFilterList(): AnimeFilterList = AnimeFilterList(
+        AnimeFilter.Header(
+            "热门/最近更新 = 各资源版块近一周新帖（高流量版块最多取最新 3 页，按回复数 / 最后回复排序）；" +
+                "搜索页可选版块、排序和时间。部分资源区需要 Lv.2，搜索最多返回站点提供的 100 条结果。",
+        ),
+        BoardFilter(),
+        SortFilter(),
+        TimeFilter(),
+    )
+
+    override suspend fun getPopularAnime(page: Int): AnimesPage =
+        resourceFeedPage(page, "replies")
+
+    override suspend fun getLatestUpdates(page: Int): AnimesPage =
+        resourceFeedPage(page, "lastpost")
+
+    override suspend fun getSearchAnime(
+        page: Int,
+        query: String,
+        filters: AnimeFilterList,
+    ): AnimesPage {
+        val board = boardOf(filters)
+        val sort = sortOf(filters)
+        val time = timeOf(filters)
+        val keyword = query.trim()
+
+        if (keyword.isEmpty() && time == "0") {
+            return if (board == 0) {
+                resourceFeedPage(page, sort)
+            } else {
+                boardPage(board, sort, page)
+            }
+        }
+
+        return searchPage(page, keyword, board, sort, time)
+    }
+
+    /**
+     * 热门/最近更新：逐个子版块按发帖时间读取，保留一周内新发布的帖子，
+     * 再在本地按回复数或最后回复时间排序。按「最后回复」翻版块会把被顶起来的老帖算进来，
+     * 所以只看发帖时间；置顶公告（displayorder 非 0）不参与榜单。
+     */
+    private suspend fun resourceFeedPage(page: Int, sort: String): AnimesPage = feedMutex.withLock {
+        val now = System.currentTimeMillis()
+        if (feedPool == null || (page <= 1 && now - feedLoadedAt > FEED_CACHE_TTL_MS)) {
+            feedPool = loadFeed()
+            feedLoadedAt = now
+        }
+
+        val all = feedPool.orEmpty().sortedWith(feedComparator(sort))
+        val end = page * PAGE_SIZE
+        val start = (page - 1) * PAGE_SIZE
+        if (start >= all.size) {
+            AnimesPage(emptyList(), false)
+        } else {
+            val items = all.subList(start, minOf(end, all.size)).map { it.toAnime() }
+            AnimesPage(items, all.size > end)
+        }
+    }
+
+    private suspend fun loadFeed(): List<FeedEntry> {
+        val cutoff = System.currentTimeMillis() / 1000 - FEED_WINDOW_SECONDS
+        val semaphore = Semaphore(FEED_CONCURRENCY)
+        val entries = coroutineScope {
+            FEED_BOARDS.map { board ->
+                async { semaphore.withPermit { collectBoardFeed(board, cutoff) } }
+            }.awaitAll().flatten()
+        }
+
+        val unique = LinkedHashMap<String, FeedEntry>()
+        for (entry in entries) unique.putIfAbsent(entry.tid, entry)
+        return unique.values.toList()
+    }
+
+    private suspend fun collectBoardFeed(board: FeedBoard, cutoff: Long): List<FeedEntry> {
+        val result = ArrayList<FeedEntry>()
+        var page = 1
+        while (page <= board.maxPages) {
+            val variables = try {
+                getApi(boardApiUrl(board.id, "dateline", page, board.tpp))
+            } catch (_: BoardUnavailableException) {
+                break
+            }
+            val threads = variables.forum_threadlist
+            val normal = threads.filter { (it.displayorder ?: "0") == "0" }
+            if (normal.isEmpty()) break
+
+            val icon = iconUrl(variables.forum?.icon)
+            for (thread in normal) {
+                val entry = toFeedEntry(board, thread, cutoff, icon) ?: continue
+                result.add(entry)
+            }
+
+            val oldest = normal.mapNotNull { it.dbdateline?.toLongOrNull() }.minOrNull() ?: break
+            if (oldest < cutoff || normal.size < board.tpp) break
+            page++
+        }
+        return result
+    }
+
+    private fun toFeedEntry(
+        board: FeedBoard,
+        thread: ApiThread,
+        cutoff: Long,
+        icon: String?,
+    ): FeedEntry? {
+        val tid = thread.tid.takeIf { it.isNotBlank() } ?: return null
+        if ((thread.displayorder ?: "0") != "0") return null
+        val postDate = thread.dbdateline?.toLongOrNull() ?: return null
+        if (postDate < cutoff) return null
+        val lastPost = thread.dblastpost?.toLongOrNull() ?: postDate
+
+        return FeedEntry(
+            tid = tid,
+            title = thread.subject?.trim().orEmpty().ifBlank { "ZodGame #$tid" },
+            author = thread.author?.trim()?.takeIf { it.isNotEmpty() },
+            boardName = board.name,
+            replies = thread.replies?.toIntOrNull() ?: 0,
+            views = thread.views?.toIntOrNull() ?: 0,
+            postDate = postDate,
+            lastPost = lastPost,
+            icon = icon,
+        )
+    }
+
+    private fun feedComparator(sort: String): Comparator<FeedEntry> = when (sort) {
+        "replies" -> compareByDescending<FeedEntry> { it.replies }
+            .thenByDescending { it.lastPost }
+            .thenByDescending { it.postDate }
+            .thenBy { it.tid }
+        "dateline" -> compareByDescending<FeedEntry> { it.postDate }
+            .thenByDescending { it.lastPost }
+            .thenByDescending { it.replies }
+            .thenBy { it.tid }
+        "views" -> compareByDescending<FeedEntry> { it.views }
+            .thenByDescending { it.lastPost }
+            .thenByDescending { it.replies }
+            .thenBy { it.tid }
+        else -> compareByDescending<FeedEntry> { it.lastPost }
+            .thenByDescending { it.replies }
+            .thenByDescending { it.postDate }
+            .thenBy { it.tid }
+    }
+
+    /** 直接浏览版块：不做本地排序，完全按站点顺序和分页。 */
+    private suspend fun boardPage(boardId: Int, sort: String, page: Int): AnimesPage {
+        val variables = getApi(boardApiUrl(boardId, sort, page, BOARD_PAGE_SIZE))
+        val forum = variables.forum
+        val boardName = forum?.name?.trim()?.takeIf { it.isNotEmpty() }
+            ?: BOARD_NAMES_BY_ID[boardId]
+            ?: "ZodGame"
+        val icon = iconUrl(forum?.icon)
+        val items = variables.forum_threadlist.mapNotNull { thread ->
+            thread.toListAnime(boardId, boardName, icon)
+        }
+        val total = forum?.threads?.toIntOrNull() ?: 0
+        val hasNext = items.isNotEmpty() &&
+            (if (total > 0) page * BOARD_PAGE_SIZE < total else items.size >= BOARD_PAGE_SIZE)
+        return AnimesPage(items, hasNext)
+    }
+
+    private fun ApiThread.toListAnime(boardId: Int, boardName: String, icon: String?): SAnime? {
+        val tid = tid.takeIf { it.isNotBlank() } ?: return null
+        return SAnime.create().apply {
+            url = threadPath(tid)
+            title = cleanTitle(subject).ifBlank { "ZodGame #$tid" }
+            author = this@toListAnime.author?.trim()?.takeIf { it.isNotEmpty() }
+            genre = boardName
+            description = "ZodGame · $boardName"
+            thumbnail_url = coverUrl(tid) ?: icon
+            status = SAnime.COMPLETED
+            update_strategy = AnimeUpdateStrategy.ONLY_FETCH_ONCE
+            initialized = false
+        }
+    }
+
+    // ============================== 搜索 ==============================
+
+    private suspend fun searchPage(
+        page: Int,
+        keyword: String,
+        board: Int,
+        sort: String,
+        time: String,
+    ): AnimesPage {
+        val key = "$keyword\u0000$board\u0000$sort\u0000$time"
+        if (page <= 1) {
+            val document = submitSearch(searchUrl(keyword, board, sort, time))
+            val pagination = parseSearchPagination(document)
+            val session = SearchSession(pagination.pageTemplate, pagination.maxPage)
+            rememberSearchSession(key, session)
+            return AnimesPage(parseSearchRows(document), 1 < session.maxPage)
+        }
+
+        val session = searchSessions[key]
+            ?: throw Exception("ZodGame：搜索会话已过期，请返回第一页重新搜索。")
+        if (page > session.maxPage) return AnimesPage(emptyList(), false)
+        val template = session.pageTemplate ?: return AnimesPage(emptyList(), false)
+        val document = getHtml(desktopSearchPageUrl(template, page), searchHeaders)
+        return AnimesPage(parseSearchRows(document), page < session.maxPage)
+    }
+
+    /** 搜索结果的翻页链接不带 mobile=no，而本站会按 UA 返回完全不同的手机版页面。 */
+    private fun desktopSearchPageUrl(template: String, page: Int): String =
+        template.replaceFirst("%d", page.toString()) + "&mobile=no"
+
+    private suspend fun submitSearch(url: String): Document {
+        searchMutex.withLock {
+            val now = System.currentTimeMillis()
+            val wait = SEARCH_INTERVAL_MS - (now - lastSearchAt)
+            if (wait > 0) {
+                throw Exception(
+                    "ZodGame：搜索太频繁，站点限制每 30 秒只能搜索一次，请约 " +
+                        "${(wait + 999) / 1000} 秒后再试。",
+                )
+            }
+            lastSearchAt = now
+        }
+
+        return try {
+            getHtml(url, searchHeaders)
+        } catch (e: Exception) {
+            // 登录/Cookie/网络错误时站点通常还没有记一次搜索，清掉本地计时，避免登录回来立刻被拦。
+            if (e.message?.contains("30 秒") != true) {
+                lastSearchAt = 0L
+            }
+            throw e
+        }
+    }
+
+    private suspend fun getHtml(url: String, requestHeaders: Headers = headers): Document {
+        val response = client.get(
+            url,
+            requestHeaders,
+            cacheControl = CacheControl.FORCE_NETWORK,
+            ensureSuccess = false,
+        )
+        return response.use {
+            val document = it.asJsoup()
+            if (!it.isSuccessful) {
+                if (isChallengePage(document)) throw Exception(CLOUDFLARE_MESSAGE)
+                throw Exception("ZodGame：HTTP ${it.code}")
+            }
+            checkPage(document)
+            document
+        }
+    }
+
+    private fun checkPage(document: Document) {
+        if (isChallengePage(document)) throw Exception(CLOUDFLARE_MESSAGE)
+
+        // 登录后的桌面页面一定有退出链接；搜索页不会出现中文「欢迎您」这种依赖用户名的文案。
+        if (document.selectFirst("a[href*='action=logout']") == null) {
+            throw Exception(LOGIN_MESSAGE)
+        }
+
+        // 只检查提示区，避免帖子标题里恰好含有「没有权限」之类的词导致正常搜索被误判。
+        val notice = if (document.title().contains("提示信息")) {
+            document.text()
+        } else {
+            document.select(".alert_error, .alert_info, #messagelogin, .tip").text()
+        }
+        if (notice.contains("30 秒内只能进行一次搜索")) {
+            throw Exception("ZodGame：搜索太频繁，站点限制每 30 秒只能搜索一次，请稍后再试。")
+        }
+        if (notice.contains("您没有权限") || notice.contains("没有权限") ||
+            notice.contains("只有注册会员") || notice.contains("积分不足")
+        ) {
+            throw Exception(NO_ACCESS_MESSAGE)
+        }
+        if (notice.contains("尚未登录") || notice.contains("请登录")) {
+            throw Exception(LOGIN_MESSAGE)
+        }
+    }
+
+    private fun parseSearchPagination(document: Document): SearchPagination {
+        var maxPage = 0
+        var template: String? = null
+        for (link in document.select(".pg a[href*='page=']")) {
+            val href = link.absUrl("href").ifBlank { link.attr("href") }
+            val match = SEARCH_PAGE_QUERY_REGEX.find(href) ?: continue
+            val page = match.groupValues[2].toIntOrNull() ?: continue
+            if (page > maxPage) maxPage = page
+            if (template == null) {
+                template = href.replaceRange(match.groups[2]!!.range, "%d")
+            }
+        }
+        return SearchPagination(maxOf(1, maxPage), template)
+    }
+
+    private fun rememberSearchSession(key: String, session: SearchSession) {
+        if (searchSessions.size >= MAX_SEARCH_SESSIONS && !searchSessions.containsKey(key)) {
+            searchSessions.keys.firstOrNull()?.let(searchSessions::remove)
+        }
+        searchSessions[key] = session
+    }
+
+    private fun parseSearchRows(document: Document): List<SAnime> {
+        val result = ArrayList<SAnime>()
+        val seen = HashSet<String>()
+        for (item in document.select("li.pbw")) {
+            val link = item.selectFirst("h3 a[href*='tid=']") ?: continue
+            val href = link.absUrl("href").ifBlank { link.attr("href") }
+            val tid = TID_REGEX.find(href)?.groupValues?.get(1) ?: continue
+            if (!seen.add(tid)) continue
+
+            val meta = item.select("p").lastOrNull()?.select("span").orEmpty()
+            val boardLink = meta.getOrNull(2)?.selectFirst("a[href*='fid=']")
+            val boardId = boardLink?.attr("href")?.let {
+                FID_REGEX.find(it)?.groupValues?.get(1)?.toIntOrNull()
+            }
+            val boardName = boardLink?.text()?.trim()?.takeIf { it.isNotEmpty() }
+            val author = meta.getOrNull(1)?.selectFirst("a")?.text()?.trim()?.takeIf { it.isNotEmpty() }
+
+            result.add(
+                SAnime.create().apply {
+                    url = threadPath(tid)
+                    title = link.text().trim().ifBlank { "ZodGame #$tid" }
+                    this.author = author
+                    genre = boardName
+                    description = boardName?.let { "ZodGame · $it" }
+                    thumbnail_url = coverUrl(tid) ?: boardId?.let { boardIcons[it] }
+                    status = SAnime.COMPLETED
+                    update_strategy = AnimeUpdateStrategy.ONLY_FETCH_ONCE
+                    initialized = false
+                },
+            )
+        }
+        return result
+    }
+
+    private fun searchUrl(keyword: String, board: Int, sort: String, time: String): String =
+        baseUrl.toHttpUrl().newBuilder()
+            .addPathSegments("search.php")
+            .addQueryParameter("mod", "forum")
+            .addQueryParameter("mobile", "no")
+            .addQueryParameter("searchsubmit", "yes")
+            .addQueryParameter("srchtxt", keyword)
+            .addQueryParameter("srchfrom", time)
+            .addQueryParameter("before", "0")
+            .addQueryParameter("orderby", sort)
+            .addQueryParameter("ascdesc", "desc")
+            .addQueryParameter("srchfid[]", if (board == 0) "all" else board.toString())
+            .build()
+            .toString()
+
+    // ============================== 详情 / 剧集 ==============================
+
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime, episodes)
+
+        val id = tidOf(anime.url)
+        val variables = getApi(threadApiUrl(id))
+        val thread = variables.thread
+            ?: throw Exception("ZodGame：帖子不存在，或当前账号无权查看。")
+        val firstPost = variables.postlist.firstOrNull { it.first == "1" }
+            ?: variables.postlist.firstOrNull()
+        val attachments = attachmentsOf(firstPost?.attachments)
+        val content = Jsoup.parse(firstPost?.message.orEmpty(), baseUrl)
+        val images = imageUrls(content)
+        val readaccess = variables.readaccess?.toLongOrNull() ?: 0L
+
+        val newAnime = if (fetchDetails) {
+            buildThreadAnime(anime, id, thread, firstPost, content, attachments, images, readaccess)
+        } else {
+            anime
+        }
+        val newEpisodes = if (fetchEpisodes) {
+            parseThreadEpisodes(content, attachments, images, readaccess)
+        } else {
+            episodes
+        }
+        return SAnimeUpdate(newAnime, newEpisodes)
+    }
+
+    private fun buildThreadAnime(
+        anime: SAnime,
+        id: String,
+        thread: ApiThread,
+        firstPost: ApiPost?,
+        content: Element,
+        attachments: List<ApiAttachment>,
+        images: List<String>,
+        readaccess: Long,
+    ): SAnime {
+        val boardName = anime.genre?.substringBefore(',')?.trim()?.takeIf { it.isNotEmpty() }
+            ?: thread.fid?.toIntOrNull()?.let { BOARD_NAMES_BY_ID[it] }
+        val author = thread.author?.trim()?.takeIf { it.isNotEmpty() }
+            ?: firstPost?.author?.trim()?.takeIf { it.isNotEmpty() }
+        val published = formatDate(thread.dateline?.toLongOrNull())
+        val body = plainText(content.html())
+        val bodyText = if (body.length > DESCRIPTION_LIMIT) {
+            body.take(DESCRIPTION_LIMIT) + "…"
+        } else {
+            body
+        }
+
+        val description = buildString {
+            if (!boardName.isNullOrBlank()) append("版块：").append(boardName).append('\n')
+            if (!author.isNullOrBlank()) append("作者：").append(author).append('\n')
+            if (published.isNotEmpty()) append("发布：").append(published).append('\n')
+            if (isNotEmpty()) append('\n')
+            append(bodyText.ifBlank { "（正文为空，可能只有图片、隐藏内容或附件。）" })
+
+            if (attachments.isNotEmpty()) {
+                append("\n\n附件：")
+                for (attachment in attachments) {
+                    val name = attachment.filename?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: "附件 ${attachment.aid.orEmpty()}".trim()
+                    val size = attachment.attachsize?.trim()?.takeIf { it.isNotEmpty() }
+                    append("\n- ").append(name)
+                    if (size != null) append("（").append(size).append("）")
+                    when {
+                        !attachmentReadable(attachment, readaccess) -> append("【需原帖阅读权限】")
+                        !attachmentVisible(attachment, readaccess) -> append("【需在原帖购买】")
+                    }
+                }
+            }
+
+            append("\n\n原帖：").append(threadUrl(id))
+            append("\n（图片 / GIF 已列在剧集；附件、网盘链接和隐藏内容请点右上角在 WebView 打开原帖查看。）")
+        }
+
+        return SAnime.create().apply {
+            url = threadPath(id)
+            title = cleanTitle(thread.subject).ifBlank { "ZodGame #$id" }
+            this.author = author
+            genre = boardName
+            thumbnail_url = images.firstOrNull() ?: anime.thumbnail_url
+            this.description = description
+            status = SAnime.COMPLETED
+            update_strategy = AnimeUpdateStrategy.ONLY_FETCH_ONCE
+            initialized = true
+        }
+    }
+
+    private fun parseThreadEpisodes(
+        content: Element,
+        attachments: List<ApiAttachment>,
+        images: List<String>,
+        readaccess: Long,
+    ): List<SEpisode> {
+        val urls = LinkedHashSet<String>()
+        urls.addAll(images)
+        urls.addAll(imageAttachmentUrls(attachments, readaccess))
+        urls.addAll(videoUrls(content))
+
+        return urls.take(MAX_PREVIEWS).mapIndexed { index, url ->
+            SEpisode.create().apply {
+                this.url = url
+                name = mediaName(url, index + 1)
+                episode_number = (index + 1).toFloat()
+                scanlator = NAME
+            }
+        }
+    }
+
+    // ============================== 播放 ==============================
+
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
+        if (episode.url.isBlank()) return emptyList()
+        return listOf(
+            Hoster(
+                hosterUrl = episode.url,
+                hosterName = episode.name.ifBlank { NAME },
+            ),
+        )
+    }
+
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
+        val url = hoster.hosterUrl
+        if (url.isBlank()) return emptyList()
+        return listOf(
+            Video(
+                videoUrl = url,
+                videoTitle = hoster.hosterName.ifBlank { mediaName(url, 1) },
+                headers = mediaHeaders(url),
+            ),
+        )
+    }
+
+    // ============================== 网络 ==============================
+
+    private suspend fun getApi(url: String): ApiVariables {
+        val response = client.get(
+            url,
+            headers,
+            cacheControl = CacheControl.FORCE_NETWORK,
+            ensureSuccess = false,
+        )
+        return response.use {
+            val body = it.body.string()
+            if (!it.isSuccessful) {
+                if (looksLikeChallenge(body)) throw Exception(CLOUDFLARE_MESSAGE)
+                throw Exception("ZodGame：HTTP ${it.code}")
+            }
+            if (looksLikeChallenge(body)) throw Exception(CLOUDFLARE_MESSAGE)
+            if (!body.trimStart().startsWith("{")) throw Exception(LOGIN_MESSAGE)
+
+            val payload = body.trimStart().parseAs<ApiResponse>(json)
+            if (payload.error == "to_login") throw Exception(LOGIN_MESSAGE)
+
+            payload.message?.let { message ->
+                val text = plainText(message.messagestr.orEmpty())
+                    .removePrefix("mobile:")
+                    .trim()
+                if (text.isNotBlank()) {
+                    if (text.contains("积分不足") || text.contains("禁言")) {
+                        throw BoardUnavailableException(NO_ACCESS_MESSAGE)
+                    }
+                    if (text.contains("登录")) throw Exception(LOGIN_MESSAGE)
+                    throw Exception("ZodGame：$text")
+                }
+            }
+            if (!payload.error.isNullOrBlank()) {
+                throw Exception("ZodGame：${payload.error}")
+            }
+
+            val variables = payload.variables ?: throw Exception("ZodGame：接口返回为空")
+            variables.forum?.let { forum ->
+                val fid = forum.fid?.toIntOrNull()
+                val icon = iconUrl(forum.icon)
+                if (fid != null && icon != null) boardIcons[fid] = icon
+            }
+            variables
+        }
+    }
+
+    private fun looksLikeChallenge(body: String): Boolean =
+        body.contains("Just a moment", ignoreCase = true) ||
+            body.contains("Attention Required", ignoreCase = true) ||
+            body.contains("challenge-platform", ignoreCase = true) ||
+            body.contains("cf-mitigated", ignoreCase = true)
+
+    private fun isChallengePage(document: Document): Boolean {
+        val title = document.title()
+        return title.contains("Just a moment", ignoreCase = true) ||
+            title.contains("Attention Required", ignoreCase = true) ||
+            document.selectFirst("form#challenge-form") != null
+    }
+
+    private fun formatDate(seconds: Long?): String {
+        if (seconds == null) return ""
+        val format = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+        format.timeZone = TimeZone.getTimeZone("Asia/Shanghai")
+        return format.format(Date(seconds * 1000))
+    }
+
+    // ============================== 解析工具 ==============================
+
+    private fun cleanTitle(raw: String?): String = Jsoup.parse(raw.orEmpty()).text().trim()
+
+    private fun plainText(html: String): String {
+        val text = runCatching {
+            Html.fromHtml(html, Html.FROM_HTML_MODE_LEGACY).toString()
+        }.getOrDefault(html)
+        return text
+            .replace('\u00A0', ' ')
+            .lines()
+            .joinToString("\n") { it.trim() }
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
+    }
+
+    private fun imageUrls(content: Element): List<String> {
+        val urls = LinkedHashSet<String>()
+        for (image in content.select("img")) {
+            val raw = image.attr("file")
+                .ifBlank { image.attr("zoomfile") }
+                .ifBlank { image.attr("data-original-src") }
+                .ifBlank { image.attr("data-src") }
+                .ifBlank { image.attr("src") }
+            val url = absoluteUrl(raw) ?: continue
+            if (isUiImage(url)) continue
+            urls.add(url)
+        }
+        return urls.toList()
+    }
+
+    private fun iconUrl(raw: String?): String? =
+        raw?.trim()?.takeIf { it.isNotEmpty() }?.let { absoluteUrl(it) ?: it }
+
+    private fun videoUrls(content: Element): List<String> {
+        val urls = LinkedHashSet<String>()
+        for (link in content.select("a[href]")) {
+            val url = absoluteUrl(link.attr("href")) ?: continue
+            if (VIDEO_REGEX.containsMatchIn(url)) urls.add(url)
+        }
+        for (video in content.select("video[src], video source[src], video[data-src]")) {
+            val raw = video.attr("src").ifBlank { video.attr("data-src") }
+            val url = absoluteUrl(raw) ?: continue
+            if (VIDEO_REGEX.containsMatchIn(url)) urls.add(url)
+        }
+        return urls.toList()
+    }
+
+    private fun absoluteUrl(raw: String): String? {
+        val value = raw.trim().removePrefix("./")
+        if (value.isEmpty()) return null
+        val lower = value.lowercase(Locale.US)
+        if (lower.startsWith("data:", true) || lower.startsWith("javascript:", true) ||
+            lower.startsWith("about:", true) || lower.startsWith("mailto:", true) ||
+            value.startsWith("#")
+        ) {
+            return null
+        }
+        return when {
+            value.startsWith("//") -> "https:$value"
+            lower.startsWith("https://") || lower.startsWith("http://") -> value
+            value.startsWith("/") -> baseUrl + value
+            else -> "$baseUrl/$value"
+        }
+    }
+
+    private fun isUiImage(url: String): Boolean =
+        url.contains("/static/image/", ignoreCase = true) ||
+            url.contains("smallface", ignoreCase = true) ||
+            url.contains("smiley", ignoreCase = true) ||
+            url.contains("/smilies/", ignoreCase = true) ||
+            url.contains("/filetype/", ignoreCase = true)
+
+    private fun mediaName(url: String, index: Int): String = when {
+        url.contains(".gif", ignoreCase = true) -> "GIF $index"
+        VIDEO_REGEX.containsMatchIn(url) -> "视频 $index"
+        else -> "图片 $index"
+    }
+
+    private fun mediaHeaders(url: String): Headers {
+        if (!url.contains("zodgame.xyz", ignoreCase = true)) return headers
+        val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull().orEmpty()
+        if (cookie.isBlank()) return headers
+        return headers.newBuilder().set("Cookie", cookie).build()
+    }
+
+    private fun attachmentsOf(element: JsonElement?): List<ApiAttachment> {
+        val nodes = when (element) {
+            is JsonObject -> element.values.toList()
+            is JsonArray -> element.toList()
+            else -> emptyList()
+        }
+        return nodes.mapNotNull { node ->
+            runCatching { node.parseAs<ApiAttachment>(json) }.getOrNull()
+        }
+    }
+
+    private fun attachmentVisible(attachment: ApiAttachment, readaccess: Long): Boolean {
+        val price = attachment.price?.toLongOrNull() ?: 0L
+        return attachmentReadable(attachment, readaccess) && (price <= 0L || attachment.payed == "1")
+    }
+
+    private fun attachmentReadable(attachment: ApiAttachment, readaccess: Long): Boolean =
+        (attachment.readperm?.toLongOrNull() ?: 0L) <= readaccess
+
+    private fun attachmentUrl(attachment: ApiAttachment): String? =
+        attachmentUrl(attachment.attachment, attachment.url)
+
+    private fun attachmentUrl(path: String?, base: String?): String? {
+        val value = path?.trim().orEmpty()
+        if (value.isEmpty()) return null
+        val lower = value.lowercase(Locale.US)
+        if (lower.startsWith("http://") || lower.startsWith("https://") || value.startsWith("//")) {
+            return absoluteUrl(value)
+        }
+
+        val prefix = base?.trim().orEmpty().ifBlank { "data/attachment/forum/" }
+        val prefixLower = prefix.lowercase(Locale.US)
+        return if (prefixLower.startsWith("http://") || prefixLower.startsWith("https://") ||
+            prefix.startsWith("//")
+        ) {
+            val root = absoluteUrl(prefix) ?: return null
+            root.trimEnd('/') + "/" + value.trimStart('/')
+        } else {
+            "$baseUrl/${prefix.trim('/')}/${value.trimStart('/')}"
+        }
+    }
+
+    private fun imageAttachmentUrls(attachments: List<ApiAttachment>, readaccess: Long): List<String> =
+        attachments
+            .filter { it.isimage == "1" && attachmentVisible(it, readaccess) }
+            .mapNotNull(::attachmentUrl)
+
+    private fun imageAttachmentUrlsFromJson(attachments: Any?, readaccess: Long): List<String> {
+        val nodes = ArrayList<JSONObject>()
+        when (attachments) {
+            is JSONObject -> {
+                val keys = attachments.keys()
+                while (keys.hasNext()) {
+                    attachments.optJSONObject(keys.next())?.let(nodes::add)
+                }
+            }
+            is JSONArray -> {
+                for (index in 0 until attachments.length()) {
+                    attachments.optJSONObject(index)?.let(nodes::add)
+                }
+            }
+        }
+
+        return nodes.mapNotNull { node ->
+            if (node.optString("isimage") != "1") return@mapNotNull null
+            val readperm = node.optString("readperm").toLongOrNull() ?: 0L
+            if (readperm > readaccess) return@mapNotNull null
+            val price = node.optString("price").toLongOrNull() ?: 0L
+            val payed = node.optString("payed")
+            if (price > 0L && payed != "1") return@mapNotNull null
+            attachmentUrl(node.optString("attachment"), node.optString("url"))
+        }
+    }
+
+    private fun coverUrl(tid: String): String? =
+        runCatching { imageServer.urlFor(threadApiUrl(tid)) }.getOrNull()
+
+    /** 图片代理拿到帖子 JSON 后，取首帖第一张非表情图（没有则取图片附件）并返回图片字节。 */
+    private fun coverBytes(apiBytes: ByteArray): ByteArray? {
+        val root = runCatching { JSONObject(String(apiBytes, Charsets.UTF_8)) }.getOrNull()
+            ?: return null
+        val variables = root.optJSONObject("Variables") ?: return null
+        val posts = variables.optJSONArray("postlist") ?: return null
+        val post = posts.optJSONObject(0) ?: return null
+
+        val content = Jsoup.parse(post.optString("message"), baseUrl)
+        val readaccess = variables.optString("readaccess").toLongOrNull() ?: 0L
+        val imageUrl = imageUrls(content).firstOrNull()
+            ?: imageAttachmentUrlsFromJson(post.opt("attachments"), readaccess).firstOrNull()
+            ?: return null
+        return fetchImageBytes(imageUrl)
+    }
+
+    private fun fetchImageBytes(url: String): ByteArray? = runCatching {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", webViewUserAgent)
+            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+            .header("Referer", "$baseUrl/")
+        if (url.contains("zodgame.xyz", ignoreCase = true)) {
+            val cookie = runCatching { CookieManager.getInstance().getCookie(url) }
+                .getOrNull()
+                .orEmpty()
+            if (cookie.isNotBlank()) builder.header("Cookie", cookie)
+        }
+        imageClient.newCall(builder.build()).execute().use { response ->
+            if (!response.isSuccessful) return@use null
+            val bytes = response.body.bytes()
+            bytes.takeIf(::looksLikeImage)
+        }
+    }.getOrNull()
+
+    private fun looksLikeImage(bytes: ByteArray): Boolean = when {
+        bytes.size > 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> true
+        bytes.size > 8 && bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() -> true
+        bytes.size > 6 && bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() -> true
+        bytes.size > 12 && bytes.copyOfRange(0, 4).contentEquals("RIFF".toByteArray()) &&
+            bytes.copyOfRange(8, 12).contentEquals("WEBP".toByteArray()) -> true
+        bytes.size > 2 && bytes[0] == 'B'.code.toByte() && bytes[1] == 'M'.code.toByte() -> true
+        bytes.size > 12 && bytes.copyOfRange(4, 8).contentEquals("ftyp".toByteArray()) -> true
+        else -> false
+    }
+
+    private fun boardApiUrl(board: Int, sort: String, page: Int, tpp: Int): String =
+        "$baseUrl/api/mobile/index.php?version=4&module=forumdisplay&fid=$board" +
+            "&orderby=$sort&ascdesc=desc&page=$page&tpp=$tpp"
+
+    private fun threadApiUrl(id: String): String =
+        "$baseUrl/api/mobile/index.php?version=4&module=viewthread&tid=$id"
+
+    private fun threadPath(id: String): String = "/forum.php?mod=viewthread&tid=$id"
+
+    private fun threadUrl(id: String): String = "$baseUrl/forum.php?mod=viewthread&tid=$id"
+
+    private fun tidOf(url: String): String {
+        TID_REGEX.find(url)?.let { return it.groupValues[1] }
+        throw Exception("ZodGame：无效的帖子地址")
+    }
+
+    private fun boardOf(filters: AnimeFilterList): Int {
+        val state = filters.filterIsInstance<BoardFilter>().firstOrNull()?.state ?: 0
+        return BOARD_IDS.getOrNull(state) ?: 0
+    }
+
+    private fun sortOf(filters: AnimeFilterList): String {
+        val state = filters.filterIsInstance<SortFilter>().firstOrNull()?.state ?: 0
+        return SORT_VALUES.getOrNull(state) ?: "lastpost"
+    }
+
+    private fun timeOf(filters: AnimeFilterList): String {
+        val state = filters.filterIsInstance<TimeFilter>().firstOrNull()?.state ?: 0
+        return TIME_VALUES.getOrNull(state) ?: "0"
+    }
+
+    // ============================== 数据 ==============================
+
+    private data class FeedBoard(
+        val id: Int,
+        val name: String,
+        val tpp: Int,
+        val maxPages: Int,
+    )
+
+    private data class FeedEntry(
+        val tid: String,
+        val title: String,
+        val author: String?,
+        val boardName: String,
+        val replies: Int,
+        val views: Int,
+        val postDate: Long,
+        val lastPost: Long,
+        val icon: String?,
+    )
+
+    private fun FeedEntry.toAnime(): SAnime = SAnime.create().apply {
+        val entry = this@toAnime
+        url = "/forum.php?mod=viewthread&tid=${entry.tid}"
+        title = cleanTitle(entry.title).ifBlank { "ZodGame #${entry.tid}" }
+        author = entry.author
+        genre = entry.boardName
+        description = "ZodGame · ${entry.boardName}"
+        thumbnail_url = coverUrl(entry.tid) ?: entry.icon
+        status = SAnime.COMPLETED
+        update_strategy = AnimeUpdateStrategy.ONLY_FETCH_ONCE
+        initialized = false
+    }
+
+    private data class SearchPagination(
+        val maxPage: Int,
+        val pageTemplate: String?,
+    )
+
+    private data class SearchSession(
+        val pageTemplate: String?,
+        val maxPage: Int,
+    )
+
+    private class BoardUnavailableException(message: String) : Exception(message)
+
+    private class BoardFilter : AnimeFilter.Select<String>("版块", BOARD_NAMES)
+
+    private class SortFilter : AnimeFilter.Select<String>("排序", SORT_NAMES)
+
+    private class TimeFilter : AnimeFilter.Select<String>("时间", TIME_NAMES)
+
+    companion object {
+        private const val NAME = "ZodGame"
+        private const val FALLBACK_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
+                "Chrome/131.0.0.0 Mobile Safari/537.36"
+        private const val DESCRIPTION_LIMIT = 3500
+        private const val MAX_PREVIEWS = 80
+        private const val PAGE_SIZE = 50
+        private const val BOARD_PAGE_SIZE = 50
+        private const val MAX_SEARCH_SESSIONS = 12
+        private const val FEED_WINDOW_SECONDS = 7L * 24 * 60 * 60
+        private const val FEED_CACHE_TTL_MS = 60_000L
+        private const val FEED_CONCURRENCY = 6
+        private const val SEARCH_INTERVAL_MS = 30_500L
+        private const val COVER_PORT = 18948
+        private const val IMAGE_TIMEOUT_SECONDS = 45L
+
+        private const val LOGIN_MESSAGE =
+            "ZodGame：还没有登录。请点右上角在 WebView 打开 ZodGame 并登录" +
+                "（Cloudflare 验证也在 WebView 里完成，扩展共用登录状态），然后回来刷新。"
+        private const val CLOUDFLARE_MESSAGE =
+            "ZodGame：被 Cloudflare 拦住，请先在 Aniyomi 的 WebView 打开 ZodGame 完成验证，再回来刷新。"
+        private const val NO_ACCESS_MESSAGE =
+            "ZodGame：当前账号等级不足（资源区通常需要 Lv.2）或处于禁言状态。"
+
+        private val TID_REGEX = Regex("tid[=-](\\d+)")
+        private val FID_REGEX = Regex("fid=(\\d+)")
+        private val SEARCH_PAGE_QUERY_REGEX = Regex("([?&]page=)(\\d+)")
+        private val VIDEO_REGEX = Regex(
+            """\.(?:mp4|webm|m3u8)(?:[?#].*)?$""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val FEED_BOARDS = listOf(
+            FeedBoard(13, "绅士游戏集散地", 200, 3),
+            FeedBoard(10, "3D动画&CG分享", 200, 3),
+            FeedBoard(100, "日系3D游戏专区", 200, 3),
+            FeedBoard(68, "欧美3D游戏专区", 200, 3),
+            FeedBoard(104, "游戏广场", 200, 3),
+            FeedBoard(102, "VAM 专区", 200, 3),
+            FeedBoard(106, "Honey Select2", 100, 2),
+            FeedBoard(98, "恋爱活动", 100, 2),
+            FeedBoard(145, "甘夏之地", 100, 2),
+            FeedBoard(75, "3D定制女仆专区", 100, 2),
+            FeedBoard(12, "萌你妹果园", 100, 2),
+            FeedBoard(25, "CG同萌", 50, 2),
+            FeedBoard(111, "MMD专区", 50, 2),
+            FeedBoard(96, "Comic Market", 50, 2),
+            FeedBoard(36, "动漫园地", 50, 2),
+            FeedBoard(132, "Fallen Doll讨论区", 50, 2),
+            FeedBoard(142, "夏のサカり", 50, 2),
+            FeedBoard(143, "爱语心通", 50, 2),
+            FeedBoard(138, "夏日狂欢", 50, 2),
+            FeedBoard(136, "Honey Come", 50, 2),
+            FeedBoard(127, "恋活！Sunshine", 50, 2),
+            FeedBoard(82, "Honey Select", 50, 2),
+            FeedBoard(133, "Room Girl", 50, 2),
+            FeedBoard(99, "AI少女", 50, 2),
+            FeedBoard(97, "欲望工坊", 50, 2),
+            FeedBoard(67, "人工学园2", 50, 2),
+            FeedBoard(93, "Play Home", 50, 2),
+            FeedBoard(2, "I社历代", 50, 2),
+            FeedBoard(4, "MOD&插件制作交流", 50, 2),
+            FeedBoard(135, "ILL资讯区", 50, 2),
+            FeedBoard(119, "综合游戏资讯", 50, 2),
+        )
+
+        private val BOARD_NAMES = arrayOf(
+            "全部版块",
+            "游戏广场", "VAM 专区", "Honey Select2", "恋爱活动", "甘夏之地",
+            "3D定制女仆专区", "萌你妹果园", "CG同萌", "MMD专区", "Comic Market",
+            "动漫园地", "绅士游戏集散地", "3D动画&CG分享", "日系3D游戏专区",
+            "欧美3D游戏专区", "Fallen Doll讨论区", "夏のサカり", "爱语心通",
+            "夏日狂欢", "Honey Come", "恋活！Sunshine", "Honey Select", "Room Girl",
+            "AI少女", "欲望工坊", "人工学园2", "Play Home", "I社历代",
+            "MOD&插件制作交流", "ILL资讯区", "综合游戏资讯", "裸奔求物公园",
+            "I社求物及咨询区",
+        )
+
+        private val BOARD_IDS = intArrayOf(
+            0,
+            104, 102, 106, 98, 145, 75, 12, 25, 111, 96, 36,
+            13, 10, 100, 68, 132, 142, 143, 138, 136, 127, 82, 133,
+            99, 97, 67, 93, 2, 4, 135, 119, 110, 109,
+        )
+
+        private val BOARD_NAMES_BY_ID = BOARD_IDS.drop(1)
+            .zip(BOARD_NAMES.drop(1))
+            .toMap()
+
+        private val SORT_NAMES = arrayOf("最后回复", "最新发帖", "回复最多", "浏览最多")
+        private val SORT_VALUES = arrayOf("lastpost", "dateline", "replies", "views")
+
+        private val TIME_NAMES = arrayOf("不限时间", "1天内", "1周内", "1个月内", "3个月内", "1年内")
+        private val TIME_VALUES = arrayOf("0", "86400", "604800", "2592000", "7776000", "31536000")
+    }
+}

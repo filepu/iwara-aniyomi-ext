@@ -47,6 +47,7 @@ loadIndividualExtension("all", "bilibili")
 loadIndividualExtension("all", "asmrone")
 loadIndividualExtension("all", "civitai")
 loadIndividualExtension("all", "southplus")
+loadIndividualExtension("all", "zodgame")
 
 /**
  * ===================================== COMMON CONFIGURATION ======================================
