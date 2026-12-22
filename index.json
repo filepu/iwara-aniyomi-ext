@@ -17,6 +17,23 @@
     ]
   },
   {
+    "name": "Aniyomi: BepisDB",
+    "pkg": "eu.kanade.tachiyomi.animeextension.all.bepisdb",
+    "apk": "aniyomi-all.bepisdb-v16.1.apk",
+    "lang": "all",
+    "code": 1,
+    "version": "16.1",
+    "nsfw": 1,
+    "sources": [
+      {
+        "name": "BepisDB Koikatsu",
+        "lang": "en",
+        "id": "1136689239164989052",
+        "baseUrl": "https://db.bepis.moe"
+      }
+    ]
+  },
+  {
     "name": "Aniyomi: Bilibili",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.bilibili",
     "apk": "aniyomi-all.bilibili-v16.1.apk",
@@ -138,10 +155,10 @@
   {
     "name": "Aniyomi: Pawchive",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.pawchive",
-    "apk": "aniyomi-all.pawchive-v16.1.apk",
+    "apk": "aniyomi-all.pawchive-v16.2.apk",
     "lang": "all",
-    "code": 1,
-    "version": "16.1",
+    "code": 2,
+    "version": "16.2",
     "nsfw": 1,
     "sources": [
       {
