@@ -36,3 +36,12 @@ internal class PawFile(
 internal class PawProfile(
     val name: String? = null,
 )
+
+@Serializable
+internal class PawCreator(
+    val id: String = "",
+    val name: String = "",
+    @SerialName("public_id") val publicId: String? = null,
+    val service: String = "",
+    val favorited: Int = 0,
+)

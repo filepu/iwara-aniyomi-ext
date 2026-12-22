@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.animeextension.all.pawchive
 
 import android.text.Html
 import android.webkit.WebSettings
+import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimeUpdateStrategy
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -15,7 +16,10 @@ import keiyoushi.network.get
 import keiyoushi.source.AniSource
 import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.applicationContext
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.parseAs
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import okhttp3.CacheControl
 import okhttp3.Headers
@@ -31,6 +35,7 @@ import kotlin.coroutines.cancellation.CancellationException
  *
  * - 列表优先使用站点 API；热门页读取 HTML 榜单。
  * - 帖子 = 番剧，正文图片 / GIF / 视频 = 剧集。
+ * - 搜索支持“帖子搜索”和“作者搜索”；作者搜索先下载站点全量作者索引再在本地匹配。
  * - 站点本身是公开的 Patreon / Pixiv Fanbox / SubscribeStar 帖子归档；
  *   无预览权限的文件只显示公开缩略图，不越过登录、付费或权限限制。
  */
@@ -55,6 +60,10 @@ class Pawchive(
         coerceInputValues = true
     }
 
+    private val creatorsMutex = Mutex()
+    private var creatorsCache: List<PawCreator>? = null
+    private var creatorsCachedAt = 0L
+
     // ============================== 列表 ==============================
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
@@ -63,7 +72,10 @@ class Pawchive(
         .set("Accept", "application/json, text/html;q=0.9, */*;q=0.8")
         .set("Accept-Language", "en-US,en;q=0.9")
 
-    override fun getFilterList(): AnimeFilterList = AnimeFilterList()
+    override fun getFilterList(): AnimeFilterList = AnimeFilterList(
+        SearchModeFilter(),
+        AnimeFilter.Header("“作者搜索”模式：搜索框填作者名（如 虚子）或 patreon:63398464；首次会下载全部作者列表，稍慢。"),
+    )
 
     override suspend fun getPopularAnime(page: Int): AnimesPage {
         if (page < 1) return AnimesPage(emptyList(), false)
@@ -95,6 +107,10 @@ class Pawchive(
         val keyword = query.trim()
         if (keyword.isEmpty()) return getLatestUpdates(page)
 
+        if (filters.firstInstanceOrNull<SearchModeFilter>()?.state == SEARCH_MODE_AUTHOR) {
+            return authorPostsPage(page, keyword)
+        }
+
         val url = "$baseUrl/api/v1/posts".toHttpUrl().newBuilder()
             .addQueryParameter("q", keyword)
             .addQueryParameter("o", ((page - 1) * PAGE_SIZE).toString())
@@ -102,17 +118,77 @@ class Pawchive(
         return postsPage(url)
     }
 
+    private suspend fun authorPostsPage(page: Int, authorQuery: String): AnimesPage {
+        val creator = resolveCreator(authorQuery)
+        val url = "$baseUrl/api/v1/${creator.service}/user/${creator.id}".toHttpUrl().newBuilder()
+            .addQueryParameter("o", ((page - 1) * PAGE_SIZE).toString())
+            .build()
+        val posts = getJson(url).parseAs<List<PawPost>>(json)
+        return AnimesPage(posts.map { toAnime(it, creator.name) }, posts.size == PAGE_SIZE)
+    }
+
     private suspend fun postsPage(url: HttpUrl): AnimesPage {
         val posts = getJson(url).parseAs<List<PawPost>>(json)
         return AnimesPage(posts.map(::toAnime), posts.size == PAGE_SIZE)
     }
 
-    private fun toAnime(post: PawPost): SAnime {
+    private suspend fun resolveCreator(query: String): PawCreator {
+        parseCreatorReference(query)?.let { return it }
+
+        val creators = allCreators()
+        val needle = query.trim().trimStart('@')
+        val exact = creators.filter { creator ->
+            creator.name.equals(needle, ignoreCase = true) ||
+                creator.publicId?.equals(needle, ignoreCase = true) == true ||
+                creator.id == needle
+        }
+        val matches = exact.ifEmpty {
+            creators.filter { creator ->
+                creator.name.contains(needle, ignoreCase = true) ||
+                    creator.publicId?.contains(needle, ignoreCase = true) == true
+            }
+        }
+        return matches.maxByOrNull { it.favorited }
+            ?: throw Exception(
+                "Pawchive：未找到作者“$needle”。请输入作者名，或 service:ID（如 patreon:63398464）。",
+            )
+    }
+
+    private suspend fun allCreators(): List<PawCreator> = creatorsMutex.withLock {
+        val cached = creatorsCache
+        if (cached != null && System.currentTimeMillis() - creatorsCachedAt < CREATOR_CACHE_MS) {
+            return@withLock cached
+        }
+        getJson("$baseUrl/api/v1/creators")
+            .parseAs<List<PawCreator>>(json)
+            .also {
+                creatorsCache = it
+                creatorsCachedAt = System.currentTimeMillis()
+            }
+    }
+
+    private fun parseCreatorReference(input: String): PawCreator? {
+        val value = input.trim()
+        CREATOR_URL_REGEX.find(value)?.let { match ->
+            val service = match.groupValues[1].lowercase()
+            val id = match.groupValues[2]
+            if (service in KNOWN_SERVICES && id.isNotBlank()) {
+                return PawCreator(id = id, service = service)
+            }
+        }
+        val direct = CREATOR_REFERENCE_REGEX.matchEntire(value) ?: return null
+        val service = direct.groupValues[1].lowercase()
+        val id = direct.groupValues[2]
+        if (service !in KNOWN_SERVICES || id.isBlank()) return null
+        return PawCreator(id = id, service = service)
+    }
+
+    private fun toAnime(post: PawPost, authorName: String? = null): SAnime {
         val service = serviceLabel(post.service)
         return SAnime.create().apply {
             url = postPath(post)
             title = cleanTitle(post.title).ifBlank { "Pawchive #${post.id}" }
-            author = service.ifBlank { null }
+            author = authorName?.trim()?.takeIf { it.isNotEmpty() } ?: service.ifBlank { null }
             genre = service.ifBlank { null }
             thumbnail_url = thumbnailUrl(post.file)
                 ?: post.attachments.firstNotNullOfOrNull { thumbnailUrl(it) }
@@ -496,6 +572,8 @@ class Pawchive(
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/131.0.0.0 Mobile Safari/537.36"
         private const val PAGE_SIZE = 50
+        private const val SEARCH_MODE_AUTHOR = 1
+        private const val CREATOR_CACHE_MS = 60 * 60 * 1000L
         private const val DESCRIPTION_LIMIT = 3000
         private const val SNIPPET_LIMIT = 500
         private const val CLOUDFLARE_MESSAGE =
@@ -503,7 +581,15 @@ class Pawchive(
 
         private val POST_PATH_REGEX = Regex("""/([^/]+)/user/([^/]+)/post/(\d+)""")
         private val POST_ID_REGEX = Regex("""/post/(\d+)""")
+        private val CREATOR_URL_REGEX = Regex("""/([A-Za-z0-9_-]+)/user/([A-Za-z0-9_-]+)(?:/|$)""")
+        private val CREATOR_REFERENCE_REGEX = Regex("""^([A-Za-z0-9_-]+)[:/]([A-Za-z0-9_-]+)$""")
+        private val KNOWN_SERVICES = setOf("patreon", "fanbox", "subscribestar")
         private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "avif")
         private val VIDEO_EXTENSIONS = setOf("mp4", "webm", "mov", "m4v", "m3u8")
     }
 }
+
+private class SearchModeFilter : AnimeFilter.Select<String>(
+    "搜索方式",
+    arrayOf("帖子搜索", "作者搜索"),
+)
