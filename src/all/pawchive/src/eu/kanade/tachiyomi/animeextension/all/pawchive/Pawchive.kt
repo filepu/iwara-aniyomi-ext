@@ -94,9 +94,6 @@ class Pawchive(
         if (page < 1) return AnimesPage(emptyList(), false)
         val keyword = query.trim()
         if (keyword.isEmpty()) return getLatestUpdates(page)
-        if (keyword.length < MIN_SEARCH_LENGTH) {
-            throw Exception("Pawchive：搜索词至少需要 $MIN_SEARCH_LENGTH 个字符。")
-        }
 
         val url = "$baseUrl/api/v1/posts".toHttpUrl().newBuilder()
             .addQueryParameter("q", keyword)
@@ -499,7 +496,6 @@ class Pawchive(
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/131.0.0.0 Mobile Safari/537.36"
         private const val PAGE_SIZE = 50
-        private const val MIN_SEARCH_LENGTH = 3
         private const val DESCRIPTION_LIMIT = 3000
         private const val SNIPPET_LIMIT = 500
         private const val CLOUDFLARE_MESSAGE =

@@ -51,6 +51,7 @@ loadIndividualExtension("all", "zodgame")
 loadIndividualExtension("all", "pawchive")
 loadIndividualExtension("all", "kknow")
 loadIndividualExtension("all", "jiushengku")
+loadIndividualExtension("all", "bepisdb")
 
 /**
  * ===================================== COMMON CONFIGURATION ======================================
