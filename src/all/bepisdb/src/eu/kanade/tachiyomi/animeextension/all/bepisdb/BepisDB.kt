@@ -108,8 +108,8 @@ class BepisDB(
     ): AnimesPage {
         if (page < 1 || page > MAX_PAGES) return AnimesPage(emptyList(), false)
         val payload = fetchSearch(searchUrl(page, order, field, keyword))
-        val pages = if (payload.total > 0) {
-            minOf((payload.total + PAGE_SIZE - 1) / PAGE_SIZE, MAX_PAGES)
+        val pages = if (payload.searchHitCount > 0) {
+            minOf((payload.searchHitCount + PAGE_SIZE - 1) / PAGE_SIZE, MAX_PAGES)
         } else {
             0
         }
