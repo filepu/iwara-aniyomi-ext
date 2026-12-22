@@ -1,7 +1,16 @@
 package eu.kanade.tachiyomi.animeextension.all.jiushengku
 
+import android.app.AlertDialog
+import android.os.Handler
+import android.os.Looper
 import android.text.Html
+import android.webkit.CookieManager
 import android.webkit.WebSettings
+import android.widget.Toast
+import aniyomi.lib.imgserver.ImageServerManager
+import androidx.preference.Preference
+import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimeUpdateStrategy
@@ -15,40 +24,86 @@ import keiyoushi.annotation.Source
 import keiyoushi.network.get
 import keiyoushi.source.AniSource
 import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.addSwitchPreference
 import keiyoushi.utils.applicationContext
+import keiyoushi.utils.delegate
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import okhttp3.CacheControl
+import okhttp3.FormBody
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 玖生库资源站源。
  *
  * - 列表、搜索使用 WordPress REST 接口；首页「阅读榜」作为热门。
  * - 帖子 = 番剧，正文预览图 / 视频 = 剧集。
+ * - 支持每日自动签到和设置页手动签到，使用 Aniyomi WebView 的登录态，不保存账号密码。
+ * - 列表封面优先用正文首图；正文没有图片时，由本机图片代理读取文章头图。
  * - 下载地址通常在付费或积分隐藏区，扩展不绕过限制；请在 WebView 打开原帖查看。
  */
 @Source
 class JiuShengKu(
     override val lang: String,
     override val id: Long,
-) : AniSource() {
+) : AniSource(),
+    ConfigurableAnimeSource {
 
     override val name = "玖生库"
     override val baseUrl = "https://jiushengku.com"
     override val supportsLatest = true
 
+    private val preferences by getPreferencesLazy()
+    private val autoSignPref by preferences.delegate(PREF_AUTO_SIGN, true)
+    private var lastSignPref by preferences.delegate(PREF_LAST_SIGN, 0L)
+    private var signStatusPref by preferences.delegate(PREF_SIGN_STATUS, "")
+    private var signDetailPref by preferences.delegate(PREF_SIGN_DETAIL, "")
+    private var signStatusPreference: Preference? = null
+    private val signRunning = AtomicBoolean(false)
+    private val signLock = Any()
+
     private val webViewUserAgent: String by lazy {
         runCatching { WebSettings.getDefaultUserAgent(applicationContext) }
             .getOrDefault(FALLBACK_USER_AGENT)
+    }
+
+    private val imageClient by lazy {
+        client.newBuilder()
+            .callTimeout(IMAGE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val imageServer by lazy {
+        ImageServerManager(
+            client = imageClient,
+            userAgent = webViewUserAgent,
+            referer = "$baseUrl/",
+            preferredPort = COVER_PORT,
+            maxCacheEntries = 16,
+            accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            transform = ::coverBytes,
+            validateRemote = { it.startsWith("$baseUrl/archives/") && ARCHIVE_ID_REGEX.containsMatchIn(it) },
+        )
+    }
+
+    init {
+        runCatching { imageServer.ensureStarted() }
     }
 
     private val json = Json {
@@ -64,6 +119,15 @@ class JiuShengKu(
             .build()
     }
 
+    private val signHeaders: Headers by lazy {
+        headers.newBuilder()
+            .set("Accept", "application/json, */*;q=0.1")
+            .set("Referer", "$baseUrl/")
+            .set("Origin", baseUrl)
+            .set("X-Requested-With", "XMLHttpRequest")
+            .build()
+    }
+
     // ============================== 列表 ==============================
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
@@ -73,31 +137,254 @@ class JiuShengKu(
         .set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
-        AnimeFilter.Header("列表来自 WordPress 接口，显示正文预览图；下载地址和隐藏内容需在 WebView 登录并按站点要求查看。热门取自首页阅读榜（最多 6 条）。"),
+        AnimeFilter.Header("列表来自 WordPress 接口，封面取正文首图，正文无图时取文章头图；下载地址和隐藏内容需在 WebView 登录并按站点要求查看。热门取自首页阅读榜（最多 6 条）。"),
         BoardFilter(),
         SortFilter(),
         TimeFilter(),
     )
 
     override suspend fun getPopularAnime(page: Int): AnimesPage {
+        if (page <= 1) maybeDailySign()
         if (page > 1) return AnimesPage(emptyList(), false)
         val items = parseHotPosts(getDocument(baseUrl))
         if (items.isNotEmpty()) return AnimesPage(items, false)
-        return getLatestUpdates(page)
+        return postsPage(page, "", 0, "date", 0)
     }
 
-    override suspend fun getLatestUpdates(page: Int): AnimesPage =
-        postsPage(page, "", 0, "date", 0)
+    override suspend fun getLatestUpdates(page: Int): AnimesPage {
+        if (page <= 1) maybeDailySign()
+        return postsPage(page, "", 0, "date", 0)
+    }
 
     override suspend fun getSearchAnime(
         page: Int,
         query: String,
         filters: AnimeFilterList,
     ): AnimesPage {
+        if (page <= 1) maybeDailySign()
         val board = boardOf(filters)
         val sort = sortOf(filters)
         val days = timeOf(filters)
         return postsPage(page, query.trim(), board, sort, days)
+    }
+
+    // ============================== 签到 ==============================
+
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        val context = screen.context
+        screen.addSwitchPreference(
+            key = PREF_AUTO_SIGN,
+            default = true,
+            title = "自动签到",
+            summary = "每天第一次刷列表时自动签到（使用 Aniyomi WebView 里的登录状态）",
+        )
+        screen.addPreference(
+            Preference(context).apply {
+                title = "立即签到"
+                summary = "使用 Aniyomi WebView 里登录的玖生库账号签到一次"
+                setOnPreferenceClickListener {
+                    signNow()
+                    true
+                }
+            },
+        )
+        val statusPreference = Preference(context).apply {
+            title = "上次签到结果"
+            summary = signStatusPref.ifBlank { "还没有签到记录" }
+            setOnPreferenceClickListener {
+                val detail = signDetailPref.ifBlank {
+                    signStatusPref.ifBlank { "还没有签到记录" }
+                }
+                AlertDialog.Builder(context)
+                    .setTitle("上次签到结果")
+                    .setMessage(detail)
+                    .setPositiveButton("关闭", null)
+                    .show()
+                true
+            }
+        }
+        signStatusPreference = statusPreference
+        screen.addPreference(statusPreference)
+        screen.addPreference(
+            Preference(context).apply {
+                title = "怎么登录"
+                summary = "在扩展页面的 WebView 登录玖生库即可，扩展不保存账号密码"
+                setOnPreferenceClickListener {
+                    AlertDialog.Builder(context)
+                        .setTitle("签到登录")
+                        .setMessage(
+                            "1. 在扩展页面打开 WebView，登录玖生库\n" +
+                                "2. 回到这里点「立即签到」，或等下次刷新列表自动签到\n\n" +
+                                "扩展只使用 Aniyomi WebView 的登录态，不会保存账号和密码，也不会绕过网站的付费或隐藏内容。",
+                        )
+                        .setPositiveButton("知道了", null)
+                        .show()
+                    true
+                }
+            },
+        )
+    }
+
+    private suspend fun maybeDailySign() {
+        if (!autoSignPref) return
+        if (!hasLoginCookie()) return
+        if (lastSignPref >= todayKey()) return
+        if (!signRunning.compareAndSet(false, true)) return
+
+        try {
+            val result = try {
+                withContext(Dispatchers.IO) { performSign() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                SignResult(false, e.message ?: "网络异常")
+            }
+            handleSignResult(result, manual = false)
+        } finally {
+            signRunning.set(false)
+        }
+    }
+
+    private fun signNow() {
+        if (!signRunning.compareAndSet(false, true)) {
+            toast("正在签到…")
+            return
+        }
+        toast("正在签到…")
+        Thread {
+            try {
+                val result = try {
+                    performSign()
+                } catch (e: Exception) {
+                    SignResult(false, e.message ?: "网络异常")
+                }
+                handleSignResult(result, manual = true)
+            } finally {
+                signRunning.set(false)
+            }
+        }.start()
+    }
+
+    private fun performSign(): SignResult {
+        return synchronized(signLock) {
+            val request = Request.Builder()
+                .url("$baseUrl/wp-admin/admin-ajax.php")
+                .headers(signHeaders)
+                .post(
+                    FormBody.Builder()
+                        .add("action", "user_checkin")
+                        .build(),
+                )
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .build()
+
+            val response = try {
+                client.newCall(request).execute()
+            } catch (e: Exception) {
+                return SignResult(false, e.message ?: "签到请求失败")
+            }
+
+            val code = response.code
+            val body = response.use { it.body.string() }.trim()
+
+            if (code == 403 &&
+                (body.contains("Just a moment", ignoreCase = true) ||
+                    body.contains("Attention Required", ignoreCase = true) ||
+                    body.contains("cf-mitigated", ignoreCase = true))
+            ) {
+                return SignResult(false, "被 Cloudflare 拦住，请先在 WebView 打开玖生库完成验证")
+            }
+            if (code == 400 && body == "0") {
+                return SignResult(false, "未登录或登录已过期，请先在 WebView 登录玖生库")
+            }
+            if (code != 200) {
+                val data = runCatching { org.json.JSONObject(body) }.getOrNull()
+                val message = data?.optString("msg")?.trim().orEmpty()
+                return SignResult(
+                    false,
+                    message.ifBlank { "签到接口 HTTP $code" },
+                )
+            }
+
+            val data = runCatching { org.json.JSONObject(body) }.getOrNull()
+                ?: return SignResult(false, "签到接口没有返回 JSON，可能站点改版或被 Cloudflare 拦住")
+            val isError = when (val value = data.opt("error")) {
+                is Boolean -> value
+                is Number -> value.toInt() != 0
+                is String -> value == "1" || value.equals("true", ignoreCase = true)
+                else -> false
+            }
+            val message = data.optString("msg").trim()
+
+            if (message.contains("请先登录") || message.contains("登录失效")) {
+                return SignResult(false, "未登录或登录已过期，请先在 WebView 登录玖生库")
+            }
+            if (isError) {
+                if (message.contains("今日已签到") || message.contains("已经签到")) {
+                    return SignResult(true, "今日已签到", "签到接口返回：$message")
+                }
+                return SignResult(false, message.ifBlank { "签到失败" })
+            }
+            if (message.isEmpty()) {
+                return SignResult(false, "签到接口没有返回结果")
+            }
+            return SignResult(true, message, "签到接口返回：$message")
+        }
+    }
+
+    private fun handleSignResult(result: SignResult, manual: Boolean) {
+        val short = (if (result.success) "成功：" else "失败：") + result.message
+        val detail = buildString {
+            append("时间：").append(nowText()).append('\n')
+            append("结果：").append(short)
+            if (result.detail.isNotBlank()) append('\n').append(result.detail)
+        }
+        recordSignStatus(short, detail)
+
+        if (result.success) {
+            lastSignPref = todayKey()
+            toast("签到：${result.message}")
+        } else if (manual) {
+            toast("签到失败：${result.message}")
+        }
+    }
+
+    private fun hasLoginCookie(): Boolean {
+        val raw = runCatching { CookieManager.getInstance().getCookie("$baseUrl/") }
+            .getOrNull()
+            .orEmpty()
+        if (raw.isBlank()) return false
+        return raw.split(';').any { cookie ->
+            val name = cookie.substringBefore('=').trim()
+            name.startsWith("wordpress_logged_in_") &&
+                cookie.substringAfter('=', "").isNotBlank()
+        }
+    }
+
+    private fun todayKey(): Long {
+        val format = SimpleDateFormat("yyyyMMdd", Locale.US)
+        format.timeZone = TimeZone.getTimeZone("Asia/Shanghai")
+        return format.format(Date()).toLong()
+    }
+
+    private fun nowText(): String {
+        val format = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        format.timeZone = TimeZone.getTimeZone("Asia/Shanghai")
+        return format.format(Date())
+    }
+
+    private fun recordSignStatus(short: String, detail: String) {
+        signStatusPref = short
+        signDetailPref = detail
+        Handler(Looper.getMainLooper()).post {
+            signStatusPreference?.summary = short
+        }
+    }
+
+    private fun toast(message: String) {
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+        }
     }
 
     private suspend fun postsPage(
@@ -184,7 +471,7 @@ class JiuShengKu(
             title = cleanTitle(post.title?.rendered).ifBlank { "玖生库 #${post.id}" }
             author = "玖生库"
             genre = board.joinToString(" / ").ifBlank { null }
-            thumbnail_url = images.firstOrNull()
+            thumbnail_url = images.firstOrNull() ?: coverProxyUrl(post.id)
             description = buildString {
                 append("玖生库")
                 post.date?.take(10)?.let { append(" · ").append(it) }
@@ -226,7 +513,7 @@ class JiuShengKu(
                     this.title = cleanTitle(postTitle)
                     author = "玖生库"
                     genre = "热门"
-                    thumbnail_url = absoluteUrl(thumbnail)
+                    thumbnail_url = absoluteUrl(thumbnail) ?: coverProxyUrl(id.toInt())
                     description = "玖生库 · 首页阅读榜"
                     status = SAnime.COMPLETED
                     update_strategy = AnimeUpdateStrategy.ONLY_FETCH_ONCE
@@ -278,7 +565,7 @@ class JiuShengKu(
                 title = cleanTitle(post.title?.rendered).ifBlank { "玖生库 #${post.id}" }
                 author = "玖生库"
                 genre = board.joinToString(" / ").ifBlank { null }
-                thumbnail_url = images.firstOrNull()
+                thumbnail_url = images.firstOrNull() ?: anime.thumbnail_url ?: coverProxyUrl(post.id)
                 description = buildString {
                     append("版块：").append(board.joinToString(" / ").ifBlank { "未分类" })
                     post.date?.let { append('\n').append("发布：").append(it.replace('T', ' ')) }
@@ -332,6 +619,70 @@ class JiuShengKu(
         )
     }
 
+    // ============================== 封面 ==============================
+
+    private fun coverProxyUrl(postId: Int): String? =
+        runCatching { imageServer.urlFor("$baseUrl/archives/$postId") }.getOrNull()
+
+    /** 文章页 → 头图（没有时再取正文首图）→ 图片字节。 */
+    private fun coverBytes(apiBytes: ByteArray): ByteArray? {
+        val document = Jsoup.parse(String(apiBytes, Charsets.UTF_8), baseUrl)
+        val imageUrl = headCoverImage(document) ?: return null
+        return fetchImageBytes(imageUrl)
+    }
+
+    private fun headCoverImage(document: Document): String? {
+        coverImageUrl(document.selectFirst(".single-head-cover img"))?.let { return it }
+        val content = document.selectFirst(".article-content, .wp-posts-content") ?: return null
+        for (image in content.select("img")) {
+            coverImageUrl(image)?.let { return it }
+        }
+        return null
+    }
+
+    private fun coverImageUrl(image: Element?): String? {
+        if (image == null) return null
+        val raw = image.attr("data-src").trim()
+            .ifBlank { image.attr("data-original").trim() }
+            .ifBlank { image.attr("src").trim() }
+        if (raw.isBlank() || isPlaceholderImage(raw)) return null
+        return absoluteUrl(raw)?.takeIf { !isPlaceholderImage(it) }
+    }
+
+    private fun isPlaceholderImage(url: String): Boolean =
+        url.contains("thumbnail-lg.svg", ignoreCase = true) ||
+            url.contains("thumbnail.svg", ignoreCase = true) ||
+            url.contains("/themes/zibll/img/thumbnail", ignoreCase = true)
+
+    private fun fetchImageBytes(url: String): ByteArray? = runCatching {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", webViewUserAgent)
+            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+            .header("Referer", "$baseUrl/")
+        if (url.contains("jiushengku.com", ignoreCase = true)) {
+            val cookie = runCatching { CookieManager.getInstance().getCookie(url) }
+                .getOrNull()
+                .orEmpty()
+            if (cookie.isNotBlank()) builder.header("Cookie", cookie)
+        }
+        imageClient.newCall(builder.build()).execute().use { response ->
+            if (!response.isSuccessful) return@use null
+            response.body.bytes().takeIf(::looksLikeImage)
+        }
+    }.getOrNull()
+
+    private fun looksLikeImage(bytes: ByteArray): Boolean = when {
+        bytes.size > 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> true
+        bytes.size > 8 && bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() -> true
+        bytes.size > 6 && bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() -> true
+        bytes.size > 12 && bytes.copyOfRange(0, 4).contentEquals("RIFF".toByteArray()) &&
+            bytes.copyOfRange(8, 12).contentEquals("WEBP".toByteArray()) -> true
+        bytes.size > 2 && bytes[0] == 'B'.code.toByte() && bytes[1] == 'M'.code.toByte() -> true
+        bytes.size > 12 && bytes.copyOfRange(4, 8).contentEquals("ftyp".toByteArray()) -> true
+        else -> false
+    }
+
     // ============================== 网络 ==============================
 
     private suspend fun getDocument(url: String): Document {
@@ -366,7 +717,7 @@ class JiuShengKu(
             } else {
                 src
             }
-            absoluteUrl(raw)
+            absoluteUrl(raw)?.takeIf { !isPlaceholderImage(it) }
         }.distinct()
     }
 
@@ -459,6 +810,12 @@ class JiuShengKu(
         val totalPages: Int,
     )
 
+    private data class SignResult(
+        val success: Boolean,
+        val message: String,
+        val detail: String = "",
+    )
+
     private class BoardFilter : AnimeFilter.Select<String>("版块", BOARD_NAMES)
 
     private class SortFilter : AnimeFilter.Select<String>("排序", SORT_NAMES)
@@ -473,6 +830,12 @@ class JiuShengKu(
         private const val PAGE_SIZE = 20
         private const val DESCRIPTION_LIMIT = 3500
         private const val SNIPPET_LIMIT = 500
+        private const val PREF_AUTO_SIGN = "auto_sign"
+        private const val PREF_LAST_SIGN = "last_sign_day"
+        private const val PREF_SIGN_STATUS = "sign_status"
+        private const val PREF_SIGN_DETAIL = "sign_detail"
+        private const val COVER_PORT = 18950
+        private const val IMAGE_TIMEOUT_SECONDS = 45L
         private val VIDEO_REGEX = Regex("""\.(?:mp4|webm|mov|m4v|m3u8)(?:[?#].*)?$""", RegexOption.IGNORE_CASE)
         private val VIDEO_EXTENSIONS = setOf("mp4", "webm", "mov", "m4v", "m3u8")
         private val ARCHIVE_ID_REGEX = Regex("""/archives/(\d+)""")

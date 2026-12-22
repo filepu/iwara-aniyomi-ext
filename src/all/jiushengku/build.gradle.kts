@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "JiuShengKu"
-    versionCode = 1
+    versionCode = 2
     contentWarning = ContentWarning.NSFW
     libVersion = "16"
 
@@ -15,4 +15,8 @@ yuzono {
         lang = "zh"
         baseUrl = "https://jiushengku.com"
     }
+}
+
+dependencies {
+    implementation(project(":lib:imgserver"))
 }
