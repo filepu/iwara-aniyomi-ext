@@ -830,7 +830,8 @@ class ZodGame(
         val firstPost = variables.postlist.firstOrNull { it.first == "1" }
             ?: variables.postlist.firstOrNull()
         val attachments = attachmentsOf(firstPost?.attachments)
-        val content = Jsoup.parse(firstPost?.message.orEmpty(), baseUrl)
+        // v1 接口不会把 [attach] / [attachimg] 替换成图片，图片本身由下面的附件列表补上。
+        val content = Jsoup.parse(firstPost?.message.orEmpty().replace(ATTACH_TAG_REGEX, ""), baseUrl)
         val images = imageUrls(content)
         val readaccess = variables.readaccess?.toLongOrNull() ?: 0L
 
@@ -967,16 +968,27 @@ class ZodGame(
             val variables: ApiVariables? = response.use {
                 val body = it.body.string()
                 val challenged = it.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true
+                val apiVersion = it.header("X-Zod-Api-Version") ?: "4"
+                val contentType = it.header("Content-Type")
+                val server = it.header("Server")
                 if (!it.isSuccessful) {
                     if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(it.code))
                     if (it.code == 429) throw Exception(RATE_LIMIT_MESSAGE)
-                    throw Exception("ZodGame：HTTP ${it.code}")
+                    if (body.isBlank()) throw Exception("ZodGame：接口 HTTP ${it.code}（空响应）")
+                    throw Exception(htmlResponseMessage(it.code, body, contentType, server, apiVersion))
                 }
                 if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(it.code))
                 if (!body.trimStart().startsWith("{")) {
                     // 还有登录 Cookie 时，网页响应更可能是站点临时限制/会话失效，而不是从未登录。
-                    if (hasLoginCookie() && attempt < MAX_API_RETRIES) return@use null
-                    throw Exception(if (hasLoginCookie()) htmlResponseMessage(it.code, body) else LOGIN_MESSAGE)
+                    // 已经自动降级过 v1 就不再重复请求，避免越试越久。
+                    if (hasLoginCookie() && apiVersion != "1" && attempt < MAX_API_RETRIES) return@use null
+                    throw Exception(
+                        if (hasLoginCookie()) {
+                            htmlResponseMessage(it.code, body, contentType, server, apiVersion)
+                        } else {
+                            LOGIN_MESSAGE
+                        },
+                    )
                 }
 
                 val payload = body.trimStart().parseAs<ApiResponse>(json)
@@ -1051,24 +1063,42 @@ class ZodGame(
             ) != null
     }
 
-    private fun htmlResponseMessage(code: Int, body: String): String {
+    private fun htmlResponseMessage(
+        code: Int,
+        body: String,
+        contentType: String? = null,
+        server: String? = null,
+        apiVersion: String = "4",
+    ): String {
         val document = runCatching { Jsoup.parse(body, baseUrl) }.getOrNull()
         val title = document?.title()?.trim().orEmpty().take(40)
         val text = document?.text()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+        val raw = body.replace(Regex("\\s+"), " ").trim()
+        val empty = raw.isEmpty()
         val kind = when {
+            empty -> "空响应"
             text.contains("频繁") || text.contains("稍后") -> "限流页"
             text.contains("尚未登录") || text.contains("请登录") || title.contains("登录") -> "登录页"
             text.contains("没有权限") || text.contains("权限") -> "权限页"
             else -> "网页"
         }
-        val titleText = title.ifBlank { "无标题" }
-        val snippet = text.take(40)
-        val detail = if (snippet.isBlank()) {
-            "标题：$titleText"
-        } else {
-            "标题：$titleText，正文：$snippet"
+        val detail = buildList {
+            add("HTTP $code")
+            contentType?.substringBefore(';')?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+            if (empty) add("0 字节") else add("${body.length} 字")
+            server?.trim()?.takeIf { it.isNotEmpty() }?.take(40)?.let { add(it) }
+            add("API v$apiVersion")
+            if (!empty) {
+                add("标题：${title.ifBlank { "无标题" }}")
+                val snippet = if (text.isNotBlank()) text.take(40) else raw.take(40)
+                if (snippet.isNotBlank()) add("正文：$snippet")
+            }
+        }.joinToString("，")
+        if (empty) {
+            return "ZodGame：接口返回空响应（$detail）。可能是站点接口出错或临时限制；" +
+                "请稍后重试，或到 WebView 重新登录。"
         }
-        return "ZodGame：接口返回${kind}而不是数据（HTTP $code，$detail）。" +
+        return "ZodGame：接口返回${kind}而不是数据（$detail）。" +
             "可能是登录态未同步或站点临时限制；请稍后再试，或到 WebView 重新登录。"
     }
 
@@ -1413,6 +1443,10 @@ class ZodGame(
 
         private val TID_REGEX = Regex("tid[=-](\\d+)")
         private val FID_REGEX = Regex("fid=(\\d+)")
+        private val ATTACH_TAG_REGEX = Regex(
+            "\\[attach\\]\\d+\\[/attach\\]|\\[attachimg\\]\\d+\\[/attachimg\\]",
+            RegexOption.IGNORE_CASE,
+        )
         private val SEARCH_PAGE_QUERY_REGEX = Regex("([?&]page=)(\\d+)")
         private val VIDEO_REGEX = Regex(
             """\.(?:mp4|webm|m3u8)(?:[?#].*)?$""",

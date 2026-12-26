@@ -20,6 +20,10 @@ import kotlin.concurrent.withLock
  * 这个拦截器做两件事：
  * - 缓存成功的帖子 JSON，让封面和详情共用，重复打开不再请求站点；
  * - 串行限速，用户主动打开的详情优先于后台的封面请求。
+ *
+ * Discuz 移动接口 v4 的 viewthread 在帖子里有图片附件、但正文没有 [attach] 标签时，
+ * PHP 8 会对 null 调用 in_array()，接口返回空白页（有时是 5xx）。
+ * 遇到这种非 JSON 响应时自动改用 v1 接口重试一次；v1 没有这段代码。
  */
 internal class ZodThreadApiInterceptor(
     baseUrl: String,
@@ -50,9 +54,22 @@ internal class ZodThreadApiInterceptor(
         }
         cache.get(key, session)?.let { return it.toResponse(request) }
 
-        val response = chain.proceed(request)
-        val contentType = response.body?.contentType()
-        val bytes = response.use { it.body?.bytes() } ?: ByteArray(0)
+        var response = chain.proceed(request)
+        var contentType = response.body?.contentType()
+        var bytes = response.use { it.body?.bytes() } ?: ByteArray(0)
+        var apiVersion = request.url.queryParameter("version").orEmpty().ifEmpty { "4" }
+
+        if (shouldTryLegacy(request.url, response.code, bytes, session)) {
+            limiter.acquire(highPriority = !cover)
+            val legacyRequest = request.newBuilder()
+                .url(request.url.newBuilder().setQueryParameter("version", "1").build())
+                .build()
+            response = chain.proceed(legacyRequest)
+            contentType = response.body?.contentType()
+            bytes = response.use { it.body?.bytes() } ?: ByteArray(0)
+            apiVersion = "1"
+        }
+
         if (session.isNotEmpty() && isRateLimited(bytes)) {
             coverPauseUntil = System.currentTimeMillis() + COVER_PAUSE_MS
         }
@@ -61,7 +78,26 @@ internal class ZodThreadApiInterceptor(
         }
         return response.newBuilder()
             .body(bytes.toResponseBody(contentType))
+            .header("X-Zod-Api-Version", apiVersion)
             .build()
+    }
+
+    /**
+     * v4 的 viewthread 在图片附件没有 [attach] 标签时会抛 PHP TypeError。
+     * 只要请求还是 v4 且返回的不是正常帖子 JSON（空响应、HTML 或 5xx），就改用 v1 重试。
+     * 登录失效（to_login / 登录页）不重试，换版本没有意义。
+     */
+    private fun shouldTryLegacy(
+        url: HttpUrl,
+        code: Int,
+        bytes: ByteArray,
+        session: String,
+    ): Boolean {
+        if (session.isEmpty()) return false
+        if (url.queryParameter("version") != "4") return false
+        if (code >= 500) return true
+        if (code != 200) return false
+        return !isThreadPayload(bytes) && !isRateLimited(bytes)
     }
 
     private fun threadKey(url: HttpUrl): String? {

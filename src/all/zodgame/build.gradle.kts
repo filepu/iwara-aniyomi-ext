@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "ZodGame"
-    versionCode = 5
+    versionCode = 6
     contentWarning = ContentWarning.NSFW
     libVersion = "16"
 
