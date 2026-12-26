@@ -452,10 +452,12 @@ class ZodGame(
         )
         return response.use {
             val document = it.asJsoup()
+            val challenged = it.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true
             if (!it.isSuccessful) {
-                if (isChallengePage(document)) throw Exception(CLOUDFLARE_MESSAGE)
+                if (challenged || isChallengePage(document)) throw Exception(cloudflareMessage(it.code))
                 throw Exception("ZodGame：HTTP ${it.code}")
             }
+            if (challenged) throw Exception(cloudflareMessage(it.code))
             checkPage(document)
             document
         }
@@ -698,10 +700,12 @@ class ZodGame(
         client.newCall(request).execute().use { response ->
             val body = response.body.string()
             val document = Jsoup.parse(body, baseUrl)
+            val challenged = response.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true
             if (!response.isSuccessful) {
-                if (isChallengePage(document)) throw Exception(CLOUDFLARE_MESSAGE)
+                if (challenged || isChallengePage(document)) throw Exception(cloudflareMessage(response.code))
                 throw Exception("ZodGame：签到页 HTTP ${response.code}")
             }
+            if (challenged) throw Exception(cloudflareMessage(response.code))
             checkPage(document)
             return document
         }
@@ -901,11 +905,12 @@ class ZodGame(
         )
         return response.use {
             val body = it.body.string()
+            val challenged = it.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true
             if (!it.isSuccessful) {
-                if (looksLikeChallenge(body)) throw Exception(CLOUDFLARE_MESSAGE)
+                if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(it.code))
                 throw Exception("ZodGame：HTTP ${it.code}")
             }
-            if (looksLikeChallenge(body)) throw Exception(CLOUDFLARE_MESSAGE)
+            if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(it.code))
             if (!body.trimStart().startsWith("{")) throw Exception(LOGIN_MESSAGE)
 
             val payload = body.trimStart().parseAs<ApiResponse>(json)
@@ -937,17 +942,35 @@ class ZodGame(
         }
     }
 
-    private fun looksLikeChallenge(body: String): Boolean =
-        body.contains("Just a moment", ignoreCase = true) ||
-            body.contains("Attention Required", ignoreCase = true) ||
-            body.contains("challenge-platform", ignoreCase = true) ||
-            body.contains("cf-mitigated", ignoreCase = true)
+    private fun cloudflareMessage(code: Int? = null): String =
+        if (code == null) {
+            CLOUDFLARE_MESSAGE
+        } else {
+            CLOUDFLARE_MESSAGE.replace("拦住，", "拦住（HTTP $code），")
+        }
+
+    /**
+     * 只把真正的 Cloudflare 挑战页当成挑战。
+     *
+     * ZodGame 的普通页面也会加载 /cdn-cgi/challenge-platform/scripts/jsd/main.js，
+     * 但页面标题仍然是正常的；只看 challenge-platform 会把普通 HTML 响应误报成已被拦截，
+     * 例如接口跳转到登录页时就会给出错误的 Cloudflare 提示。
+     */
+    private fun looksLikeChallenge(body: String): Boolean {
+        if (!body.trimStart().startsWith("<")) return false
+        return isChallengePage(Jsoup.parse(body, baseUrl))
+    }
 
     private fun isChallengePage(document: Document): Boolean {
         val title = document.title()
         return title.contains("Just a moment", ignoreCase = true) ||
             title.contains("Attention Required", ignoreCase = true) ||
-            document.selectFirst("form#challenge-form") != null
+            title.contains("请稍候") ||
+            title.contains("Checking your browser", ignoreCase = true) ||
+            title.contains("Sorry, you have been blocked", ignoreCase = true) ||
+            document.selectFirst(
+                "form#challenge-form, #challenge-form, #challenge-stage, #challenge-running, .cf-browser-verification",
+            ) != null
     }
 
     private fun formatDate(seconds: Long?): String {
@@ -1281,7 +1304,7 @@ class ZodGame(
             "ZodGame：还没有登录。请点右上角在 WebView 打开 ZodGame 并登录" +
                 "（Cloudflare 验证也在 WebView 里完成，扩展共用登录状态），然后回来刷新。"
         private const val CLOUDFLARE_MESSAGE =
-            "ZodGame：被 Cloudflare 拦住，请先在 Aniyomi 的 WebView 打开 ZodGame 完成验证，再回来刷新。"
+            "ZodGame：接口请求被 Cloudflare 拦住，请先在 Aniyomi 的 WebView 打开 ZodGame 完成验证，再回来刷新。"
         private const val NO_ACCESS_MESSAGE =
             "ZodGame：当前账号等级不足（资源区通常需要 Lv.2）或处于禁言状态。"
 
