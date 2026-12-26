@@ -45,8 +45,11 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import okhttp3.CacheControl
+import okhttp3.Cookie
+import okhttp3.CookieJar
 import okhttp3.FormBody
 import okhttp3.Headers
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -111,6 +114,7 @@ class ZodGame(
 
     private val imageClient: OkHttpClient by lazy {
         client.newBuilder()
+            .cookieJar(webViewCookieJar)
             .callTimeout(IMAGE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
     }
@@ -118,11 +122,45 @@ class ZodGame(
     /** 帖子接口缓存 + 限速，避免封面和详情重复请求，也避免短时间请求过多被站点临时当成未登录。 */
     override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder =
         addInterceptor(ZodThreadApiInterceptor(baseUrl, ::authCookie))
+            .addInterceptor { chain ->
+                val request = chain.request()
+                if (!request.url.host.equals("zodgame.xyz", ignoreCase = true)) {
+                    return@addInterceptor chain.proceed(request)
+                }
+                val cookie = webViewCookies(request.url.toString())
+                val newRequest = if (cookie.isBlank()) {
+                    request.newBuilder().removeHeader("Cookie").build()
+                } else {
+                    request.newBuilder().header("Cookie", cookie).build()
+                }
+                chain.proceed(newRequest)
+            }
             .rateLimit(permits = 6, period = 1.seconds, interval = 150.milliseconds) {
                 it.host == "zodgame.xyz" &&
                     it.encodedPath == "/api/mobile/index.php" &&
                     it.queryParameter("module") != "viewthread"
             }
+
+    /**
+     * OkHttp 自带的 CookieJar 会重新拼 Cookie 头，可能和 WebView 实际发送的不完全一致。
+     * 这里改为直接把 CookieManager 里的整段 Cookie 放进请求头，响应里的 Set-Cookie 仍写回 WebView。
+     */
+    private val webViewCookieJar = object : CookieJar {
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
+            for (cookie in cookies) {
+                runCatching { manager.setCookie(url.toString(), cookie.toString()) }
+            }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> = emptyList()
+    }
+
+    private val apiClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .cookieJar(webViewCookieJar)
+            .build()
+    }
 
     /**
      * 列表封面先返回本机 URL，由 Coil 按需加载；
@@ -457,7 +495,7 @@ class ZodGame(
     }
 
     private suspend fun getHtml(url: String, requestHeaders: Headers = headers): Document {
-        val response = client.get(
+        val response = apiClient.get(
             url,
             requestHeaders,
             cacheControl = CacheControl.FORCE_NETWORK,
@@ -659,14 +697,15 @@ class ZodGame(
             .add("formhash", formhash)
             .add("qdxq", "kx")
             .build()
+        val actionUrl = withMobileNo(action)
         val request = Request.Builder()
-            .url(withMobileNo(action))
+            .url(actionUrl)
             .headers(signHeaders)
             .post(body)
             .cacheControl(CacheControl.FORCE_NETWORK)
             .build()
         val postBody = try {
-            client.newCall(request).execute().use { response ->
+            apiClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     throw Exception("ZodGame：签到请求 HTTP ${response.code}")
                 }
@@ -705,12 +744,13 @@ class ZodGame(
     }
 
     private fun fetchSignPage(): Document {
+        val pageUrl = "$baseUrl/$SIGN_PAGE_PATH"
         val request = Request.Builder()
-            .url("$baseUrl/$SIGN_PAGE_PATH")
+            .url(pageUrl)
             .headers(signHeaders)
             .cacheControl(CacheControl.FORCE_NETWORK)
             .build()
-        client.newCall(request).execute().use { response ->
+        apiClient.newCall(request).execute().use { response ->
             val body = response.body.string()
             val document = Jsoup.parse(body, baseUrl)
             val challenged = response.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true
@@ -743,6 +783,9 @@ class ZodGame(
     }
 
     private fun hasLoginCookie(): Boolean = authCookie().isNotBlank()
+
+    private fun webViewCookies(url: String): String =
+        runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull().orEmpty()
 
     private fun todayKey(): Long {
         val format = SimpleDateFormat("yyyyMMdd", Locale.US)
@@ -915,7 +958,7 @@ class ZodGame(
     private suspend fun getApi(url: String): ApiVariables {
         var attempt = 0
         while (true) {
-            val response = client.get(
+            val response = apiClient.get(
                 url,
                 headers,
                 cacheControl = CacheControl.FORCE_NETWORK,
@@ -933,7 +976,7 @@ class ZodGame(
                 if (!body.trimStart().startsWith("{")) {
                     // 还有登录 Cookie 时，网页响应更可能是站点临时限制/会话失效，而不是从未登录。
                     if (hasLoginCookie() && attempt < MAX_API_RETRIES) return@use null
-                    throw Exception(if (hasLoginCookie()) TRANSIENT_MESSAGE else LOGIN_MESSAGE)
+                    throw Exception(if (hasLoginCookie()) htmlResponseMessage(it.code, body) else LOGIN_MESSAGE)
                 }
 
                 val payload = body.trimStart().parseAs<ApiResponse>(json)
@@ -1006,6 +1049,27 @@ class ZodGame(
             document.selectFirst(
                 "form#challenge-form, #challenge-form, #challenge-stage, #challenge-running, .cf-browser-verification",
             ) != null
+    }
+
+    private fun htmlResponseMessage(code: Int, body: String): String {
+        val document = runCatching { Jsoup.parse(body, baseUrl) }.getOrNull()
+        val title = document?.title()?.trim().orEmpty().take(40)
+        val text = document?.text()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+        val kind = when {
+            text.contains("频繁") || text.contains("稍后") -> "限流页"
+            text.contains("尚未登录") || text.contains("请登录") || title.contains("登录") -> "登录页"
+            text.contains("没有权限") || text.contains("权限") -> "权限页"
+            else -> "网页"
+        }
+        val titleText = title.ifBlank { "无标题" }
+        val snippet = text.take(40)
+        val detail = if (snippet.isBlank()) {
+            "标题：$titleText"
+        } else {
+            "标题：$titleText，正文：$snippet"
+        }
+        return "ZodGame：接口返回${kind}而不是数据（HTTP $code，$detail）。" +
+            "可能是登录态未同步或站点临时限制；请稍后再试，或到 WebView 重新登录。"
     }
 
     private fun formatDate(seconds: Long?): String {
@@ -1342,9 +1406,6 @@ class ZodGame(
             "ZodGame：接口请求被 Cloudflare 拦住，请先在 Aniyomi 的 WebView 打开 ZodGame 完成验证，再回来刷新。"
         private const val RATE_LIMIT_MESSAGE =
             "ZodGame：访问太快，站点临时把接口请求当成未登录。请等一会儿再刷新；" +
-                "如果一直这样，请在 WebView 重新登录。"
-        private const val TRANSIENT_MESSAGE =
-            "ZodGame：站点返回了网页或登录页而不是数据，可能访问太快被临时限制。请稍后再刷新；" +
                 "如果一直这样，请在 WebView 重新登录。"
         private const val MAX_API_RETRIES = 2
         private const val NO_ACCESS_MESSAGE =
