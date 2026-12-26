@@ -97,7 +97,9 @@ internal class ZodThreadApiInterceptor(
         if (url.queryParameter("version") != "4") return false
         if (code >= 500) return true
         if (code != 200) return false
-        return !isThreadPayload(bytes) && !isRateLimited(bytes)
+        // JSON 业务错误或登录错误换版本也没用；只对空白、HTML 这类非 JSON 响应降级。
+        if (String(bytes, Charsets.UTF_8).trimStart().startsWith("{")) return false
+        return !isRateLimited(bytes)
     }
 
     private fun threadKey(url: HttpUrl): String? {
