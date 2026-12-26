@@ -41,16 +41,13 @@ internal class ZodThreadApiInterceptor(
 
         cache.get(key, session)?.let { return it.toResponse(request) }
         if (cover && System.currentTimeMillis() < coverPauseUntil) {
-            return Response.Builder()
-                .request(request)
-                .protocol(Protocol.HTTP_1_1)
-                .code(503)
-                .message("cover paused")
-                .body(ByteArray(0).toResponseBody(null))
-                .build()
+            return pausedResponse(request)
         }
 
         limiter.acquire(highPriority = !cover)
+        if (cover && System.currentTimeMillis() < coverPauseUntil) {
+            return pausedResponse(request)
+        }
         cache.get(key, session)?.let { return it.toResponse(request) }
 
         val response = chain.proceed(request)
@@ -90,6 +87,14 @@ internal class ZodThreadApiInterceptor(
         }
         return text.contains("member.php?mod=logging", ignoreCase = true)
     }
+
+    private fun pausedResponse(request: Request): Response = Response.Builder()
+        .request(request)
+        .protocol(Protocol.HTTP_1_1)
+        .code(503)
+        .message("cover paused")
+        .body(ByteArray(0).toResponseBody(null))
+        .build()
 
     private class ThreadCache(
         private val ttlMs: Long,
