@@ -32,6 +32,7 @@ import keiyoushi.utils.parseAs
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -110,6 +111,10 @@ class ZodGame(
             .callTimeout(IMAGE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
     }
+
+    /** 帖子接口缓存 + 限速，避免封面和详情重复请求，也避免短时间请求过多被站点临时当成未登录。 */
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder =
+        addInterceptor(ZodThreadApiInterceptor(baseUrl, ::authCookie))
 
     /**
      * 列表封面先返回本机 URL，由 Coil 按需加载；
@@ -717,16 +722,19 @@ class ZodGame(
         else -> "$url?mobile=no"
     }
 
-    private fun hasLoginCookie(): Boolean {
+    private fun authCookie(): String {
         val raw = runCatching { CookieManager.getInstance().getCookie("$baseUrl/") }
             .getOrNull()
             .orEmpty()
-        if (raw.isBlank()) return false
-        return raw.split(';').any { cookie ->
+        if (raw.isBlank()) return ""
+        for (cookie in raw.split(';')) {
             val name = cookie.substringBefore('=').trim()
-            name.endsWith("_auth") && cookie.substringAfter('=', "").isNotBlank()
+            if (name.endsWith("_auth")) return cookie.substringAfter('=', "").trim()
         }
+        return ""
     }
+
+    private fun hasLoginCookie(): Boolean = authCookie().isNotBlank()
 
     private fun todayKey(): Long {
         val format = SimpleDateFormat("yyyyMMdd", Locale.US)
@@ -897,48 +905,66 @@ class ZodGame(
     // ============================== 网络 ==============================
 
     private suspend fun getApi(url: String): ApiVariables {
-        val response = client.get(
-            url,
-            headers,
-            cacheControl = CacheControl.FORCE_NETWORK,
-            ensureSuccess = false,
-        )
-        return response.use {
-            val body = it.body.string()
-            val challenged = it.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true
-            if (!it.isSuccessful) {
-                if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(it.code))
-                throw Exception("ZodGame：HTTP ${it.code}")
-            }
-            if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(it.code))
-            if (!body.trimStart().startsWith("{")) throw Exception(LOGIN_MESSAGE)
-
-            val payload = body.trimStart().parseAs<ApiResponse>(json)
-            if (payload.error == "to_login") throw Exception(LOGIN_MESSAGE)
-
-            payload.message?.let { message ->
-                val text = plainText(message.messagestr.orEmpty())
-                    .removePrefix("mobile:")
-                    .trim()
-                if (text.isNotBlank()) {
-                    if (text.contains("积分不足") || text.contains("禁言")) {
-                        throw BoardUnavailableException(NO_ACCESS_MESSAGE)
-                    }
-                    if (text.contains("登录")) throw Exception(LOGIN_MESSAGE)
-                    throw Exception("ZodGame：$text")
+        var attempt = 0
+        while (true) {
+            val response = client.get(
+                url,
+                headers,
+                cacheControl = CacheControl.FORCE_NETWORK,
+                ensureSuccess = false,
+            )
+            val variables: ApiVariables? = response.use {
+                val body = it.body.string()
+                val challenged = it.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true
+                if (!it.isSuccessful) {
+                    if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(it.code))
+                    if (it.code == 429) throw Exception(RATE_LIMIT_MESSAGE)
+                    throw Exception("ZodGame：HTTP ${it.code}")
                 }
-            }
-            if (!payload.error.isNullOrBlank()) {
-                throw Exception("ZodGame：${payload.error}")
-            }
+                if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(it.code))
+                if (!body.trimStart().startsWith("{")) {
+                    // 还有登录 Cookie 时，网页响应更可能是站点临时限制/会话失效，而不是从未登录。
+                    throw Exception(if (hasLoginCookie()) TRANSIENT_MESSAGE else LOGIN_MESSAGE)
+                }
 
-            val variables = payload.variables ?: throw Exception("ZodGame：接口返回为空")
-            variables.forum?.let { forum ->
-                val fid = forum.fid?.toIntOrNull()
-                val icon = iconUrl(forum.icon)
-                if (fid != null && icon != null) boardIcons[fid] = icon
+                val payload = body.trimStart().parseAs<ApiResponse>(json)
+                if (payload.error == "to_login") {
+                    if (!hasLoginCookie()) throw Exception(LOGIN_MESSAGE)
+                    // WebView 里的登录 Cookie 还在，说明是站点把短时间内的密集请求临时当成未登录。
+                    if (attempt < MAX_API_RETRIES) return@use null
+                    throw Exception(RATE_LIMIT_MESSAGE)
+                }
+
+                payload.message?.let { message ->
+                    val text = plainText(message.messagestr.orEmpty())
+                        .removePrefix("mobile:")
+                        .trim()
+                    if (text.isNotBlank()) {
+                        if (text.contains("积分不足") || text.contains("禁言")) {
+                            throw BoardUnavailableException(NO_ACCESS_MESSAGE)
+                        }
+                        if (text.contains("登录")) throw Exception(LOGIN_MESSAGE)
+                        if (text.contains("频繁") || text.contains("稍后")) {
+                            throw Exception(RATE_LIMIT_MESSAGE)
+                        }
+                        throw Exception("ZodGame：$text")
+                    }
+                }
+                if (!payload.error.isNullOrBlank()) {
+                    throw Exception("ZodGame：${payload.error}")
+                }
+
+                val result = payload.variables ?: throw Exception("ZodGame：接口返回为空")
+                result.forum?.let { forum ->
+                    val fid = forum.fid?.toIntOrNull()
+                    val icon = iconUrl(forum.icon)
+                    if (fid != null && icon != null) boardIcons[fid] = icon
+                }
+                result
             }
-            variables
+            if (variables != null) return variables
+            attempt++
+            delay(if (attempt == 1) 500 else 1_000)
         }
     }
 
@@ -1305,6 +1331,13 @@ class ZodGame(
                 "（Cloudflare 验证也在 WebView 里完成，扩展共用登录状态），然后回来刷新。"
         private const val CLOUDFLARE_MESSAGE =
             "ZodGame：接口请求被 Cloudflare 拦住，请先在 Aniyomi 的 WebView 打开 ZodGame 完成验证，再回来刷新。"
+        private const val RATE_LIMIT_MESSAGE =
+            "ZodGame：访问太快，站点临时把接口请求当成未登录。请等一会儿再刷新；" +
+                "如果一直这样，请在 WebView 重新登录。"
+        private const val TRANSIENT_MESSAGE =
+            "ZodGame：站点返回了网页或登录页而不是数据，可能访问太快被临时限制。请稍后再刷新；" +
+                "如果一直这样，请在 WebView 重新登录。"
+        private const val MAX_API_RETRIES = 2
         private const val NO_ACCESS_MESSAGE =
             "ZodGame：当前账号等级不足（资源区通常需要 Lv.2）或处于禁言状态。"
 
