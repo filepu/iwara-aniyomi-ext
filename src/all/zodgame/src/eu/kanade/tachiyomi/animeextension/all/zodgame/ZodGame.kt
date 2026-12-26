@@ -22,6 +22,7 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.annotation.Source
 import keiyoushi.network.get
+import keiyoushi.network.rateLimit
 import keiyoushi.source.AniSource
 import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.addSwitchPreference
@@ -62,6 +63,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * ZodGame 论坛只读浏览源。
@@ -115,6 +118,11 @@ class ZodGame(
     /** 帖子接口缓存 + 限速，避免封面和详情重复请求，也避免短时间请求过多被站点临时当成未登录。 */
     override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder =
         addInterceptor(ZodThreadApiInterceptor(baseUrl, ::authCookie))
+            .rateLimit(permits = 6, period = 1.seconds, interval = 150.milliseconds) {
+                it.host == "zodgame.xyz" &&
+                    it.encodedPath == "/api/mobile/index.php" &&
+                    it.queryParameter("module") != "viewthread"
+            }
 
     /**
      * 列表封面先返回本机 URL，由 Coil 按需加载；
@@ -924,6 +932,7 @@ class ZodGame(
                 if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(it.code))
                 if (!body.trimStart().startsWith("{")) {
                     // 还有登录 Cookie 时，网页响应更可能是站点临时限制/会话失效，而不是从未登录。
+                    if (hasLoginCookie() && attempt < MAX_API_RETRIES) return@use null
                     throw Exception(if (hasLoginCookie()) TRANSIENT_MESSAGE else LOGIN_MESSAGE)
                 }
 
