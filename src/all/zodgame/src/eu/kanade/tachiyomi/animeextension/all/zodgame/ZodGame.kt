@@ -959,8 +959,10 @@ class ZodGame(
             ensureSuccess = false,
         )
         return response.use {
-            val document = it.asJsoup()
-            val challenged = it.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true
+            val body = it.body.string()
+            val document = Jsoup.parse(body, baseUrl)
+            val challenged = it.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true ||
+                looksLikeChallenge(body)
             if (hasLoginCookie() && (challenged || !it.isSuccessful || isChallengePage(document))) {
                 val fallback = fetchViaWebView(url)?.let { body ->
                     Jsoup.parse(body, baseUrl).takeIf { parsed -> !isChallengePage(parsed) }
@@ -1219,7 +1221,8 @@ class ZodGame(
         apiClient.newCall(request).execute().use { response ->
             val body = response.body.string()
             val document = Jsoup.parse(body, baseUrl)
-            val challenged = response.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true
+            val challenged = response.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true ||
+                looksLikeChallenge(body)
             if (!response.isSuccessful) {
                 if (challenged || isChallengePage(document)) throw Exception(cloudflareMessage(response.code))
                 throw Exception("ZodGame：签到页 HTTP ${response.code}")
