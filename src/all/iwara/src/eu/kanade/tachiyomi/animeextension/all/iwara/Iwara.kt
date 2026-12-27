@@ -69,8 +69,10 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     // api.iwara.tv sits behind a Cloudflare managed challenge, which answers
     // non-browser TLS fingerprints with the "Just a moment..." page. The
     // interceptor solves it once in a WebView and replays the cookie.
+    // 直连：系统 DNS 被污染，改用内置 Cloudflare 边缘 IP；配合 Chrome UA 绕开 WAF 的 UA 拦截。
     private val clientWithCloudflare by lazy {
         network.client.newBuilder()
+            .dns(IwaraDns)
             .addInterceptor(CloudflareInterceptor(network.client))
             .build()
     }
@@ -78,6 +80,8 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
     override val client get() = clientWithCloudflare
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
+        .set("User-Agent", CHROME_UA)
+        .set("Accept-Language", "zh-CN,zh;q=0.9")
         .set("Referer", "$baseUrl/")
         .set("Origin", baseUrl)
         .set("X-Site", "www.iwara.tv")
@@ -1112,6 +1116,11 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         private const val MAX_AUTHOR_PROBES = 6
         private const val MAX_SEARCH_TERMS = 8
         private const val X_VERSION_SALT = "mSvL05GfEmeEmsEYfGCnVpEjYgTJraJN"
+
+        // iwara 的 WAF 对非浏览器 UA 直接 403（Just a moment），必须用完整 Chrome UA。
+        internal const val CHROME_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
 
         // Markers carried on our own requests so the parse step knows which index answered.
         private const val MARKER_TARGET = "__target"
