@@ -47,6 +47,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -135,6 +136,13 @@ class ZodGame(
     private val imageClient: OkHttpClient by lazy {
         client.newBuilder()
             .cookieJar(webViewCookieJar)
+            .addInterceptor(
+                ZodWebViewFallbackInterceptor(
+                    baseHost = "zodgame.xyz",
+                    hasLogin = ::hasLoginCookie,
+                    fetchBlocking = ::fetchViaWebViewBlocking,
+                ),
+            )
             .callTimeout(IMAGE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
     }
@@ -179,7 +187,22 @@ class ZodGame(
     private val apiClient: OkHttpClient by lazy {
         client.newBuilder()
             .cookieJar(webViewCookieJar)
+            .addInterceptor(
+                ZodWebViewFallbackInterceptor(
+                    baseHost = "zodgame.xyz",
+                    hasLogin = ::hasLoginCookie,
+                    fetchBlocking = ::fetchViaWebViewBlocking,
+                ),
+            )
             .build()
+    }
+
+    /**
+     * OkHttp 的 TLS 指纹和 WebView 不同，站点有时只给 OkHttp 返回 Cloudflare JS 挑战页。
+     * 兜底时改由隐藏 WebView 在 zodgame.xyz 同源页面里 fetch，Cookie 与登录态共用。
+     */
+    private val webViewFetcher by lazy {
+        ZodWebViewFetcher(baseUrl, webViewUserAgent, ::looksLikeChallenge)
     }
 
     /**
@@ -606,7 +629,10 @@ class ZodGame(
             text
         }
         loginErrorMessage(body)?.let { throw Exception("ZodGame：$it") }
-        waitForLoginUsername()?.let { return it }
+        waitForLoginUsername()?.let {
+            runCatching { CookieManager.getInstance().flush() }
+            return it
+        }
         throw Exception("ZodGame：登录失败（未检测到登录 Cookie，请检查账号密码。）")
     }
 
@@ -935,6 +961,15 @@ class ZodGame(
         return response.use {
             val document = it.asJsoup()
             val challenged = it.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true
+            if (hasLoginCookie() && (challenged || !it.isSuccessful || isChallengePage(document))) {
+                val fallback = fetchViaWebView(url)?.let { body ->
+                    Jsoup.parse(body, baseUrl).takeIf { parsed -> !isChallengePage(parsed) }
+                }
+                if (fallback != null) {
+                    checkPage(fallback)
+                    return@use fallback
+                }
+            }
             if (!it.isSuccessful) {
                 if (challenged || isChallengePage(document)) throw Exception(cloudflareMessage(it.code))
                 throw Exception("ZodGame：HTTP ${it.code}")
@@ -1389,6 +1424,7 @@ class ZodGame(
 
     private suspend fun getApi(url: String): ApiVariables {
         var attempt = 0
+        var webViewTried = false
         while (true) {
             val response = apiClient.get(
                 url,
@@ -1396,72 +1432,120 @@ class ZodGame(
                 cacheControl = CacheControl.FORCE_NETWORK,
                 ensureSuccess = false,
             )
-            val variables: ApiVariables? = response.use {
-                val body = it.body.string()
-                val challenged = it.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true
-                val apiVersion = it.header("X-Zod-Api-Version") ?: "4"
-                val contentType = it.header("Content-Type")
-                val server = it.header("Server")
-                if (!it.isSuccessful) {
-                    if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(it.code))
-                    if (it.code == 429) throw Exception(RATE_LIMIT_MESSAGE)
-                    if (body.isBlank()) throw Exception("ZodGame：接口 HTTP ${it.code}（空响应）")
-                    throw Exception(htmlResponseMessage(it.code, body, contentType, server, apiVersion))
+            val code = response.code
+            var body = response.use { it.body.string() }
+            val challenged = response.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true
+            val apiVersion = response.header("X-Zod-Api-Version") ?: "4"
+            val contentType = response.header("Content-Type")
+            val server = response.header("Server")
+            var fromWebView = false
+
+            // OkHttp 被 Cloudflare 拦成 HTML 时（常见的是一段 JS 挑战脚本），改用 WebView 同源 fetch。
+            if (hasLoginCookie() && !webViewTried &&
+                (challenged || looksLikeChallenge(body) || !body.trimStart().startsWith("{"))
+            ) {
+                webViewTried = true
+                // 拦截器在 v4 返回空白/HTML 时会自动改请求 v1；WebView 兜底也要沿用最终版本，
+                // 否则这里再请求 v4 仍可能拿到空白页。
+                val versions = buildList {
+                    add(apiVersion)
+                    // v4 对带图片附件的帖子可能返回空白；WebView 请求 v4 失败时再试 v1。
+                    if (url.contains("module=viewthread") && apiVersion != "1") add("1")
                 }
-                if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(it.code))
+                for (version in versions) {
+                    val fallbackUrl = runCatching {
+                        url.toHttpUrl().newBuilder().setQueryParameter("version", version).build().toString()
+                    }.getOrDefault(url)
+                    val webBody = fetchViaWebView(
+                        fallbackUrl,
+                        if (versions.size > 1) 15_000L else 25_000L,
+                    )
+                    if (webBody != null && webBody.trimStart().startsWith("{")) {
+                        body = webBody
+                        fromWebView = true
+                        break
+                    }
+                }
+            }
+
+            if (!fromWebView) {
+                if (!response.isSuccessful) {
+                    if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(code))
+                    if (code == 429) throw Exception(RATE_LIMIT_MESSAGE)
+                    if (body.isBlank()) throw Exception("ZodGame：接口 HTTP $code（空响应）")
+                    throw Exception(htmlResponseMessage(code, body, contentType, server, apiVersion))
+                }
+                if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(code))
                 if (!body.trimStart().startsWith("{")) {
                     // 还有登录 Cookie 时，网页响应更可能是站点临时限制/会话失效，而不是从未登录。
                     // 已经自动降级过 v1 就不再重复请求，避免越试越久。
-                    if (hasLoginCookie() && apiVersion != "1" && attempt < MAX_API_RETRIES) return@use null
+                    if (hasLoginCookie() && apiVersion != "1" && attempt < MAX_API_RETRIES) {
+                        attempt++
+                        delay(if (attempt == 1) 500 else 1_000)
+                        continue
+                    }
                     throw Exception(
                         if (hasLoginCookie()) {
-                            htmlResponseMessage(it.code, body, contentType, server, apiVersion)
+                            htmlResponseMessage(code, body, contentType, server, apiVersion)
                         } else {
                             loginMessage()
                         },
                     )
                 }
-
-                val payload = body.trimStart().parseAs<ApiResponse>(json)
-                if (payload.error == "to_login") {
-                    if (!hasLoginCookie()) throw Exception(loginMessage())
-                    // WebView 里的登录 Cookie 还在，说明是站点把短时间内的密集请求临时当成未登录。
-                    if (attempt < MAX_API_RETRIES) return@use null
-                    throw Exception(RATE_LIMIT_MESSAGE)
-                }
-
-                payload.message?.let { message ->
-                    val text = plainText(message.messagestr.orEmpty())
-                        .removePrefix("mobile:")
-                        .trim()
-                    if (text.isNotBlank()) {
-                        if (text.contains("积分不足") || text.contains("禁言")) {
-                            throw BoardUnavailableException(NO_ACCESS_MESSAGE)
-                        }
-                        if (text.contains("登录")) throw Exception(loginMessage())
-                        if (text.contains("频繁") || text.contains("稍后")) {
-                            throw Exception(RATE_LIMIT_MESSAGE)
-                        }
-                        throw Exception("ZodGame：$text")
-                    }
-                }
-                if (!payload.error.isNullOrBlank()) {
-                    throw Exception("ZodGame：${payload.error}")
-                }
-
-                val result = payload.variables ?: throw Exception("ZodGame：接口返回为空")
-                result.forum?.let { forum ->
-                    val fid = forum.fid?.toIntOrNull()
-                    val icon = iconUrl(forum.icon)
-                    if (fid != null && icon != null) boardIcons[fid] = icon
-                }
-                result
             }
-            if (variables != null) return variables
-            attempt++
-            delay(if (attempt == 1) 500 else 1_000)
+
+            val payload = body.trimStart().parseAs<ApiResponse>(json)
+            if (payload.error == "to_login") {
+                if (!hasLoginCookie()) throw Exception(loginMessage())
+                // WebView 里的登录 Cookie 还在，说明是站点把短时间内的密集请求临时当成未登录。
+                if (attempt < MAX_API_RETRIES) {
+                    attempt++
+                    delay(if (attempt == 1) 500 else 1_000)
+                    continue
+                }
+                throw Exception(RATE_LIMIT_MESSAGE)
+            }
+
+            payload.message?.let { message ->
+                val text = plainText(message.messagestr.orEmpty())
+                    .removePrefix("mobile:")
+                    .trim()
+                if (text.isNotBlank()) {
+                    if (text.contains("积分不足") || text.contains("禁言")) {
+                        throw BoardUnavailableException(NO_ACCESS_MESSAGE)
+                    }
+                    if (text.contains("登录")) throw Exception(loginMessage())
+                    if (text.contains("频繁") || text.contains("稍后")) {
+                        throw Exception(RATE_LIMIT_MESSAGE)
+                    }
+                    throw Exception("ZodGame：$text")
+                }
+            }
+            if (!payload.error.isNullOrBlank()) {
+                throw Exception("ZodGame：${payload.error}")
+            }
+
+            val result = payload.variables ?: throw Exception("ZodGame：接口返回为空")
+            result.forum?.let { forum ->
+                val fid = forum.fid?.toIntOrNull()
+                val icon = iconUrl(forum.icon)
+                if (fid != null && icon != null) boardIcons[fid] = icon
+            }
+            return result
         }
     }
+
+    private suspend fun fetchViaWebView(url: String, timeoutMs: Long = 25_000L): String? = try {
+        webViewFetcher.fetch(url, timeoutMs)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun fetchViaWebViewBlocking(url: String, timeoutMs: Long): String? = runCatching {
+        runBlocking { webViewFetcher.fetch(url, timeoutMs) }
+    }.getOrNull()
 
     private fun cloudflareMessage(code: Int? = null): String =
         if (code == null) {
@@ -1478,7 +1562,14 @@ class ZodGame(
      * 例如接口跳转到登录页时就会给出错误的 Cloudflare 提示。
      */
     private fun looksLikeChallenge(body: String): Boolean {
-        if (!body.trimStart().startsWith("<")) return false
+        val trimmed = body.trimStart()
+        if (!trimmed.startsWith("<")) return false
+        // 接口被 Cloudflare 挑战时可能只返回一段 <script>_xxx = ...</script>，没有标题和 html 标签。
+        if (trimmed.startsWith("<script", ignoreCase = true) &&
+            !trimmed.contains("<html", ignoreCase = true)
+        ) {
+            return true
+        }
         return isChallengePage(Jsoup.parse(body, baseUrl))
     }
 
@@ -1489,8 +1580,10 @@ class ZodGame(
             title.contains("请稍候") ||
             title.contains("Checking your browser", ignoreCase = true) ||
             title.contains("Sorry, you have been blocked", ignoreCase = true) ||
+            document.outerHtml().contains("_cf_chl_opt") ||
             document.selectFirst(
-                "form#challenge-form, #challenge-form, #challenge-stage, #challenge-running, .cf-browser-verification",
+                "form#challenge-form, #challenge-form, #challenge-stage, #challenge-running, " +
+                    ".cf-browser-verification, #challenge-error-text",
             ) != null
     }
 
