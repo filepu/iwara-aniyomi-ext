@@ -240,10 +240,10 @@
   {
     "name": "Aniyomi: ZodGame",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.zodgame",
-    "apk": "aniyomi-all.zodgame-v16.10.apk",
+    "apk": "aniyomi-all.zodgame-v16.11.apk",
     "lang": "all",
-    "code": 10,
-    "version": "16.10",
+    "code": 11,
+    "version": "16.11",
     "nsfw": 1,
     "sources": [
       {
