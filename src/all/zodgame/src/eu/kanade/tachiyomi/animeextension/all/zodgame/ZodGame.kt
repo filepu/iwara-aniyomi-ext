@@ -243,6 +243,7 @@ class ZodGame(
     }
 
     private val boardIcons = ConcurrentHashMap<Int, String>()
+    private val desktopThreadCache = ConcurrentHashMap<String, Pair<Long, ApiVariables>>()
     private val searchSessions = ConcurrentHashMap<String, SearchSession>()
 
     private val searchMutex = Mutex()
@@ -967,7 +968,13 @@ class ZodGame(
             val challenged = it.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true ||
                 looksLikeChallenge(body)
             if (hasLoginCookie() && (challenged || !it.isSuccessful || isChallengePage(document))) {
-                val fallback = fetchViaWebView(url)?.let { body ->
+                val fallback = fetchHtmlViaWebView(
+                    url,
+                    timeoutMs = 20_000L,
+                    ready = { body ->
+                        body.contains("action=logout") || body.contains("pbw") || body.contains("thread_subject")
+                    },
+                )?.let { body ->
                     Jsoup.parse(body, baseUrl).takeIf { parsed -> !isChallengePage(parsed) }
                 }
                 if (fallback != null) {
@@ -1296,8 +1303,14 @@ class ZodGame(
         if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime, episodes)
 
         val id = tidOf(anime.url)
-        // 优先读电脑版帖子页；移动 API 只在电脑版解析失败时兜底。
-        val variables = getDesktopThread(id) ?: getApi(threadApiUrl(id))
+        // 先用结构化 API（比整张电脑版网页小很多）；失败时再解析电脑版页面。
+        val variables = try {
+            getApi(threadApiUrl(id))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            getDesktopThread(id) ?: throw e
+        }
         val thread = variables.thread
             ?: throw Exception("ZodGame：帖子不存在，或当前账号无权查看。")
         val firstPost = variables.postlist.firstOrNull { it.first == "1" }
@@ -1326,6 +1339,8 @@ class ZodGame(
      * 解析不到时返回 null，让调用方退回移动 API。
      */
     private suspend fun getDesktopThread(id: String): ApiVariables? {
+        val now = System.currentTimeMillis()
+        desktopThreadCache[id]?.takeIf { now - it.first < DESKTOP_THREAD_TTL_MS }?.let { return it.second }
         val url = "$baseUrl/forum.php?mod=viewthread&tid=$id&mobile=no"
         val html = fetchHtmlViaWebView(url) { body ->
             body.contains("postmessage_") ||
@@ -1378,12 +1393,15 @@ class ZodGame(
             fid = document.selectFirst("input[name=fid]")?.attr("value")?.takeIf { it.isNotBlank() },
         )
         val boardName = document.selectFirst("#pt .xs2 a, .bm .xs2 a")?.text()?.trim()?.takeIf { it.isNotEmpty() }
-        return ApiVariables(
+        val result = ApiVariables(
             readaccess = "0",
             forum = boardName?.let { ApiForum(name = it) },
             thread = thread,
             postlist = listOf(post),
         )
+        if (desktopThreadCache.size >= 16) desktopThreadCache.clear()
+        desktopThreadCache[id] = now to result
+        return result
     }
 
     private fun parseDesktopDate(text: String): String? {
@@ -1673,14 +1691,6 @@ class ZodGame(
         } else {
             message + (note?.let { "（WebView 返回：$it）" } ?: "（WebView 没有返回数据）")
         }
-
-    private suspend fun fetchViaWebView(url: String, timeoutMs: Long = 25_000L): String? = try {
-        webViewFetcher.fetch(url, timeoutMs)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Throwable) {
-        null
-    }
 
     private suspend fun fetchHtmlViaWebView(
         url: String,
@@ -2127,6 +2137,7 @@ class ZodGame(
                 "如果一直这样，请在 WebView 重新登录。"
         private const val MAX_API_RETRIES = 2
         private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "avif")
+        private const val DESKTOP_THREAD_TTL_MS = 10 * 60 * 1000L
         private const val NO_ACCESS_MESSAGE =
             "ZodGame：当前账号等级不足（资源区通常需要 Lv.2）或处于禁言状态。"
 

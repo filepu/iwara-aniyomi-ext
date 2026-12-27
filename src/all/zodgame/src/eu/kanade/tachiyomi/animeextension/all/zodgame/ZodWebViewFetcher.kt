@@ -7,6 +7,8 @@ import android.os.SystemClock
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -20,16 +22,16 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.coroutines.cancellation.CancellationException
 
 /**
- * 通过一个隐藏的 WebView 在 zodgame.xyz 的同源页面里用 fetch() 请求接口。
+ * 通过隐藏 WebView 顶层导航请求接口和电脑版页面。
  *
- * 站点有 Cloudflare 的浏览器指纹校验：同样的 UA 和 Cookie，OkHttp 会被发一个 JS 挑战页，
- * 而 WebView/Chromium 的请求能直接拿到 JSON。账号密码登录写入的 Cookie 和 WebView 共用，
- * 所以这里的 fetch 会自动带上登录态；挑战页也由 WebView 自己执行。
+ * 站点有 Cloudflare 校验：同样的 UA 和 Cookie，OkHttp 和 fetch/XHR 都会被挑战，
+ * 但 WebView 的顶层导航能正常通过。账号密码登录写入的 Cookie 和 WebView 共用，
+ * 所以这里会自动带上登录态；挑战页也由 WebView 自己执行。
  *
  * 只在 OkHttp 拿到非 JSON/挑战页时兜底使用，平时仍然走 OkHttp。
  */
@@ -50,18 +52,11 @@ internal class ZodWebViewFetcher(
     private val bridge = Bridge(pending)
 
     /**
-     * 先尝试同源 fetch；如果 fetch 仍被挑战，再用 WebView 顶层导航打开同一个接口。
-     * 顶层导航会像普通浏览一样执行 Cloudflare 的 JS 挑战，成功后页面正文就是 JSON。
+     * 直接顶层导航打开接口。Cloudflare 对 fetch/XHR 也会挑战，但顶层导航能正常通过，
+     * 成功后页面正文就是 JSON，速度也比先尝试 fetch 快。
      */
-    suspend fun fetchJson(url: String, timeoutMs: Long = DEFAULT_TIMEOUT_MS): String? {
-        val deadline = SystemClock.elapsedRealtime() + timeoutMs
-        val fetchBudget = minOf(8_000L, timeoutMs / 3)
-        val fetched = fetch(url, fetchBudget)
-        if (fetched != null && fetched.trimStart().startsWith("{")) return fetched
-        val remaining = deadline - SystemClock.elapsedRealtime()
-        if (remaining <= 0) return fetched
-        return fetchDocument(url, remaining)
-    }
+    suspend fun fetchJson(url: String, timeoutMs: Long = DEFAULT_TIMEOUT_MS): String? =
+        fetchDocument(url, timeoutMs)
 
     /**
      * 顶层导航打开一个 HTML 页面，等页面真正出现 [ready] 里的内容后返回完整 outerHTML。
@@ -83,7 +78,7 @@ internal class ZodWebViewFetcher(
             }
         }
         while (SystemClock.elapsedRealtime() < deadline) {
-            delay(600)
+            delay(300)
             val current = currentUrl() ?: continue
             if (!sameTarget(current, url)) continue
             val remaining = deadline - SystemClock.elapsedRealtime()
@@ -91,71 +86,14 @@ internal class ZodWebViewFetcher(
             val html = readHtmlOnce(minOf(3_000L, remaining))
             if (html != null) {
                 last = html
-                if (!isChallenge(html) && (ready(html) || html.contains("action=login"))) {
+                if (!isChallenge(html) &&
+                    (ready(html) || html.contains("loginform_") || html.contains("id=\"loginform\""))
+                ) {
                     return@withLock html
                 }
             }
         }
         last
-    }
-
-    suspend fun fetch(url: String, timeoutMs: Long = DEFAULT_TIMEOUT_MS): String? = mutex.withLock {
-        val deadline = SystemClock.elapsedRealtime() + timeoutMs
-        var last: String? = null
-        var found: String? = null
-        while (SystemClock.elapsedRealtime() < deadline) {
-            val remaining = deadline - SystemClock.elapsedRealtime()
-            if (remaining <= 0) break
-            val body = try {
-                fetchOnce(url, minOf(ONCE_TIMEOUT_MS, remaining))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                null
-            }
-            if (body != null) {
-                last = body
-                if (!isChallenge(body)) {
-                    found = body
-                    break
-                }
-            }
-            delay(RETRY_DELAY_MS)
-        }
-        found ?: last
-    }
-
-    private suspend fun fetchOnce(url: String, timeoutMs: Long): String? {
-        ensureWebView()
-        val id = nextId.incrementAndGet().toString()
-        val deferred = CompletableDeferred<String>()
-        pending[id] = deferred
-        val script = buildString {
-            append("(function(){var id=").append(JSONObject.quote(id)).append(';')
-            append("fetch(").append(JSONObject.quote(url))
-            append(",{credentials:'include',cache:'no-store'})")
-            append(".then(function(r){return r.text();})")
-            append(".then(function(t){").append(BRIDGE_NAME).append(".onResult(id,t);})")
-            append(".catch(function(e){").append(BRIDGE_NAME).append(".onError(id,String(e));});")
-            append("})();")
-        }
-        mainHandler.post {
-            val view = webView
-            if (view == null) {
-                pending.remove(id)?.completeExceptionally(IllegalStateException("WebView 不可用"))
-            } else {
-                try {
-                    view.evaluateJavascript(script, null)
-                } catch (e: Throwable) {
-                    pending.remove(id)?.completeExceptionally(e)
-                }
-            }
-        }
-        return try {
-            withTimeoutOrNull(timeoutMs) { deferred.await() }
-        } finally {
-            pending.remove(id)
-        }
     }
 
     private suspend fun fetchDocument(url: String, timeoutMs: Long): String? = mutex.withLock {
@@ -170,7 +108,7 @@ internal class ZodWebViewFetcher(
             }
         }
         while (SystemClock.elapsedRealtime() < deadline) {
-            delay(600)
+            delay(300)
             val current = currentUrl() ?: continue
             if (!sameTarget(current, url)) continue
             val remaining = deadline - SystemClock.elapsedRealtime()
@@ -277,6 +215,25 @@ internal class ZodWebViewFetcher(
         }
         view.addJavascriptInterface(bridge, BRIDGE_NAME)
         view.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                val req = request ?: return null
+                if (req.isForMainFrame) return null
+                val url = req.url.toString()
+                val lower = url.lowercase()
+                // 只保留 Cloudflare 挑战所需的脚本；页面内容本身就是服务端 HTML，不需要站点 JS/CSS/图片。
+                if (lower.contains("challenge") || lower.contains("cloudflare") || lower.contains("cdn-cgi")) {
+                    return null
+                }
+                return WebResourceResponse(
+                    "text/plain",
+                    "utf-8",
+                    204,
+                    "No Content",
+                    emptyMap(),
+                    ByteArrayInputStream(ByteArray(0)),
+                )
+            }
+
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
                 if (this@ZodWebViewFetcher.webView === view) {
                     this@ZodWebViewFetcher.webView = null
@@ -307,7 +264,5 @@ internal class ZodWebViewFetcher(
     private companion object {
         const val BRIDGE_NAME = "ZodWebViewBridge"
         const val DEFAULT_TIMEOUT_MS = 25_000L
-        const val ONCE_TIMEOUT_MS = 6_000L
-        const val RETRY_DELAY_MS = 700L
     }
 }
