@@ -1,11 +1,20 @@
 package eu.kanade.tachiyomi.animeextension.all.zodgame
 
 import android.app.AlertDialog
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
 import android.text.Html
+import android.text.InputType
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebSettings
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import aniyomi.lib.imgserver.ImageServerManager
 import androidx.preference.Preference
@@ -25,6 +34,7 @@ import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.AniSource
 import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.addEditTextPreference
 import keiyoushi.utils.addSwitchPreference
 import keiyoushi.utils.applicationContext
 import keiyoushi.utils.delegate
@@ -32,9 +42,11 @@ import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -75,7 +87,8 @@ import kotlin.time.Duration.Companion.seconds
  * - 「热门 / 最近更新」把所有资源相关版块按发帖时间翻到一周前，只保留新发布的主题，
  *   再在本地按回复数 / 最后回复时间排序；高流量版块最多取最新 3 页，避免刷新一次抓取几十页。
  * - 搜索和版块浏览使用 Discuz 的移动端 JSON 接口，比解析桌面 HTML 更快也更稳定。
- * - 支持每日自动签到和设置页手动签到；使用 WebView 的登录状态，不保存账号密码。
+ * - 支持每日自动签到和设置页手动签到；登录默认使用 WebView 的登录状态。
+ * - 设置里可选填账号密码：通过站点验证码登录后把 Cookie 写回 WebView（密码只存在本机设置里）。
  * - 登录态与 Cloudflare 验证由 Aniyomi 的 WebView 共享；在 WebView 里打开 zodgame.xyz
  *   登录后回来刷新即可。站点会把会话和 User-Agent 绑定，所以请求必须使用 WebView 的 UA。
  * - 帖子右侧「在 WebView 打开」可查看附件、网盘链接、付费或需回复的隐藏内容。
@@ -100,6 +113,13 @@ class ZodGame(
     private var signStatusPreference: Preference? = null
     private val signRunning = AtomicBoolean(false)
     private val signLock = Any()
+
+    private var loginUserPref by preferences.delegate(PREF_LOGIN_USER, "")
+    private var loginPassPref by preferences.delegate(PREF_LOGIN_PASS, "")
+    private var loginStatusPref by preferences.delegate(PREF_LOGIN_STATUS, "")
+    private var loginDetailPref by preferences.delegate(PREF_LOGIN_DETAIL, "")
+    private var loginStatusPreference: Preference? = null
+    private val loginRunning = AtomicBoolean(false)
 
     /** ZodGame 会把登录会话与 WebView 的 UA 绑定，默认 UA 从系统 WebView 获取。 */
     private val webViewUserAgent: String by lazy {
@@ -226,6 +246,48 @@ class ZodGame(
     )
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        screen.addEditTextPreference(
+            key = PREF_LOGIN_USER,
+            default = "",
+            title = "ZodGame 账号",
+            summary = "可选；填好后点下面的「账号密码登录」输入验证码",
+            inputType = InputType.TYPE_CLASS_TEXT,
+        )
+        screen.addEditTextPreference(
+            key = PREF_LOGIN_PASS,
+            default = "",
+            title = "ZodGame 密码",
+            summary = "只保存在本机插件设置里；登录成功后会把 Cookie 写进 WebView",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        )
+        screen.addPreference(
+            Preference(screen.context).apply {
+                title = "账号密码登录"
+                summary = "读取站点验证码图片，输入后登录；登录成功会同步给 WebView"
+                setOnPreferenceClickListener {
+                    startPasswordLogin(screen.context)
+                    true
+                }
+            },
+        )
+        val loginStatus = Preference(screen.context).apply {
+            title = "账号密码登录状态"
+            summary = loginStatusPref.ifBlank { "还没有用账号密码登录过" }
+            setOnPreferenceClickListener {
+                val detail = loginDetailPref.ifBlank {
+                    loginStatusPref.ifBlank { "还没有登录记录" }
+                }
+                AlertDialog.Builder(screen.context)
+                    .setTitle("账号密码登录状态")
+                    .setMessage(detail)
+                    .setPositiveButton("关闭", null)
+                    .show()
+                true
+            }
+        }
+        loginStatusPreference = loginStatus
+        screen.addPreference(loginStatus)
+
         screen.addSwitchPreference(
             key = PREF_AUTO_SIGN,
             default = true,
@@ -260,6 +322,375 @@ class ZodGame(
         signStatusPreference = statusPreference
         screen.addPreference(statusPreference)
     }
+
+    // ============================== 账号密码登录 ==============================
+
+    private data class LoginPage(
+        val formhash: String,
+        val loginhash: String,
+        val seccodehash: String,
+        val referer: String,
+        val codemodid: String,
+    )
+
+    private fun loginPageUrl(): String = "$baseUrl/member.php?mod=logging&action=login&mobile=no"
+
+    private fun startPasswordLogin(context: Context) {
+        val user = loginUserPref.trim()
+        val pass = loginPassPref
+        if (user.isEmpty() || pass.isEmpty()) {
+            toast("请先在插件设置里填写 ZodGame 账号和密码")
+            return
+        }
+        if (!loginRunning.compareAndSet(false, true)) {
+            toast("正在登录，请稍等…")
+            return
+        }
+        toast("正在获取登录验证码…")
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val page = fetchLoginPage()
+                if (page.seccodehash.isBlank()) {
+                    withContext(Dispatchers.Main) {
+                        submitPasswordLogin(page, "", user, pass)
+                    }
+                } else {
+                    val bitmap = fetchCaptcha(page)
+                    withContext(Dispatchers.Main) {
+                        showCaptchaDialog(context, page, bitmap, user, pass)
+                    }
+                }
+            } catch (e: CancellationException) {
+                loginRunning.set(false)
+                throw e
+            } catch (e: Throwable) {
+                loginRunning.set(false)
+                val message = e.message ?: "获取登录页失败"
+                recordLoginStatus("登录失败", message)
+                toast(message)
+            }
+        }
+    }
+
+    private fun fetchLoginPage(): LoginPage {
+        val request = Request.Builder()
+            .url(loginPageUrl())
+            .headers(headers.newBuilder().set("Referer", "$baseUrl/").build())
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .build()
+        val body = apiClient.newCall(request).execute().use { response ->
+            val text = response.body.string()
+            if (!response.isSuccessful) {
+                if (response.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true ||
+                    looksLikeChallenge(text)
+                ) {
+                    throw Exception(CLOUDFLARE_MESSAGE)
+                }
+                if (response.code == 429) throw Exception(RATE_LIMIT_MESSAGE)
+                throw Exception("ZodGame：获取登录页失败（HTTP ${response.code}）")
+            }
+            if (looksLikeChallenge(text)) throw Exception(CLOUDFLARE_MESSAGE)
+            text
+        }
+        val document = Jsoup.parse(body, baseUrl)
+        val form = document.select("form").firstOrNull { candidate ->
+            candidate.selectFirst("input[name=username]") != null &&
+                candidate.selectFirst("input[name=password]") != null
+        } ?: run {
+            if (document.selectFirst("a[href*='action=logout']") != null) {
+                throw Exception("ZodGame：当前已经是登录状态，无需重复登录；要换号请先在 WebView 退出。")
+            }
+            throw Exception("ZodGame：登录页里没找到账号密码表单（站点可能改版）")
+        }
+        val formhash = form.selectFirst("input[name=formhash]")?.attr("value")?.trim().orEmpty()
+        val action = form.attr("action").trim()
+        val loginhash = Regex("loginhash=([A-Za-z0-9]+)").find(action)?.groupValues?.get(1)
+            ?: Regex("loginform_([A-Za-z0-9]+)").find(form.id())?.groupValues?.get(1)
+            ?: ""
+        val seccodehash = form.selectFirst("input[name=seccodehash]")?.attr("value")?.trim().orEmpty()
+            .ifEmpty { detectIdhash(body) }
+        val referer = form.selectFirst("input[name=referer]")?.attr("value")?.trim().orEmpty()
+            .ifBlank { "$baseUrl/" }
+        val codemodid = form.selectFirst("input[name=seccodemodid]")?.attr("value")?.trim().orEmpty()
+            .ifBlank { "member::logging" }
+        if (formhash.isEmpty() || loginhash.isEmpty()) {
+            throw Exception("ZodGame：登录页解析失败（formhash/loginhash 缺失）")
+        }
+        return LoginPage(formhash, loginhash, seccodehash, referer, codemodid)
+    }
+
+    private fun detectIdhash(html: String): String {
+        val patterns = listOf(
+            """updateseccode\(\s*['"]([A-Za-z0-9]+)['"]""",
+            """id=["']seccode_([A-Za-z0-9]+)["']""",
+            """id=["']seccodeverify_([A-Za-z0-9]+)["']""",
+            """misc\.php\?mod=seccode(?:&amp;|&)update=[^&"']+(?:&amp;|&)idhash=([A-Za-z0-9]+)""",
+        )
+        for (pattern in patterns) {
+            Regex(pattern).find(html)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return ""
+    }
+
+    private fun fetchCaptcha(page: LoginPage): Bitmap {
+        val loginUrl = loginPageUrl()
+        runCatching {
+            val url = "$baseUrl/misc.php?mod=seccode&action=update&idhash=${page.seccodehash}&inajax=1"
+            apiClient.newCall(
+                Request.Builder()
+                    .url(url)
+                    .headers(
+                        headers.newBuilder()
+                            .set("Referer", loginUrl)
+                            .set("X-Requested-With", "XMLHttpRequest")
+                            .build(),
+                    )
+                    .build(),
+            ).execute().use { it.body?.string() }
+        }
+        val url = "$baseUrl/misc.php?mod=seccode&update=${System.currentTimeMillis()}" +
+            "&idhash=${page.seccodehash}"
+        val request = Request.Builder()
+            .url(url)
+            .headers(headers.newBuilder().set("Referer", loginUrl).build())
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .build()
+        apiClient.newCall(request).execute().use { response ->
+            val bytes = response.body.bytes()
+            if (!response.isSuccessful) {
+                val text = bytes.toString(Charsets.UTF_8)
+                if (response.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true ||
+                    looksLikeChallenge(text)
+                ) {
+                    throw Exception(CLOUDFLARE_MESSAGE)
+                }
+                throw Exception("ZodGame：获取登录验证码失败（HTTP ${response.code}）")
+            }
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?: throw Exception("ZodGame：登录验证码不是图片（可能被站点拦截）")
+            return bitmap
+        }
+    }
+
+    private fun showCaptchaDialog(
+        context: Context,
+        page: LoginPage,
+        bitmap: Bitmap,
+        user: String,
+        pass: String,
+    ) {
+        val density = context.resources.displayMetrics.density
+        val padding = (16 * density).toInt()
+        val layout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padding, padding, padding, 0)
+        }
+        layout.addView(
+            TextView(context).apply {
+                text = "账号：$user\n请输入图片里的验证码（看不清就取消后再点一次）"
+                textSize = 14f
+            },
+        )
+        layout.addView(
+            ImageView(context).apply {
+                setImageBitmap(bitmap)
+                adjustViewBounds = true
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    (64 * density).toInt(),
+                ).apply { topMargin = (8 * density).toInt() }
+            },
+        )
+        val input = EditText(context).apply {
+            hint = "验证码"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (8 * density).toInt() }
+        }
+        layout.addView(input)
+
+        var submitting = false
+        val dialog = AlertDialog.Builder(context)
+            .setTitle("ZodGame 账号密码登录")
+            .setView(layout)
+            .setPositiveButton("登录", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val code = input.text.toString().trim()
+                if (code.isEmpty()) {
+                    input.error = "请输入验证码"
+                    return@setOnClickListener
+                }
+                submitting = true
+                dialog.dismiss()
+                submitPasswordLogin(page, code, user, pass)
+            }
+        }
+        dialog.setOnDismissListener {
+            if (!submitting) loginRunning.set(false)
+        }
+        dialog.show()
+        input.requestFocus()
+    }
+
+    private fun submitPasswordLogin(page: LoginPage, code: String, user: String, pass: String) {
+        recordLoginStatus("正在登录…", "正在用账号 $user 登录")
+        toast("ZodGame：正在登录…")
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val username = postLogin(page, code, user, pass)
+                val message = if (username.isBlank()) "登录成功" else "登录成功：$username"
+                recordLoginStatus("登录成功", "$message；登录 Cookie 已写入 WebView。")
+                toast("ZodGame：$message")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                val message = e.message ?: "登录失败"
+                recordLoginStatus("登录失败", message)
+                toast(message)
+            } finally {
+                loginRunning.set(false)
+            }
+        }
+    }
+
+    private fun postLogin(page: LoginPage, code: String, user: String, pass: String): String {
+        val loginUrl = loginPageUrl()
+        val url = "$baseUrl/member.php?mod=logging&action=login&loginsubmit=yes&loginhash=${page.loginhash}"
+        val form = FormBody.Builder()
+            .add("formhash", page.formhash)
+            .add("referer", page.referer)
+            .add("loginfield", "username")
+            .add("username", user)
+            .add("password", pass)
+            .add("questionid", "0")
+            .add("answer", "")
+            .add("cookietime", "2592000")
+            .apply {
+                if (page.seccodehash.isNotBlank() && code.isNotBlank()) {
+                    add("seccodehash", page.seccodehash)
+                    add("seccodemodid", page.codemodid)
+                    add("seccodeverify", code)
+                }
+            }
+            .build()
+        val request = Request.Builder()
+            .url(url)
+            .headers(
+                headers.newBuilder()
+                    .set("Referer", loginUrl)
+                    .set("Origin", baseUrl)
+                    .build(),
+            )
+            .post(form)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .build()
+        val body = apiClient.newCall(request).execute().use { response ->
+            val text = response.body.string()
+            if (!response.isSuccessful) {
+                if (response.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true ||
+                    looksLikeChallenge(text)
+                ) {
+                    throw Exception(CLOUDFLARE_MESSAGE)
+                }
+                if (response.code == 429) throw Exception(RATE_LIMIT_MESSAGE)
+                throw Exception("ZodGame：登录请求失败（HTTP ${response.code}）")
+            }
+            if (looksLikeChallenge(text)) throw Exception(CLOUDFLARE_MESSAGE)
+            text
+        }
+        loginErrorMessage(body)?.let { throw Exception("ZodGame：$it") }
+        waitForLoginUsername()?.let { return it }
+        throw Exception("ZodGame：登录失败（未检测到登录 Cookie，请检查账号密码。）")
+    }
+
+    private fun waitForLoginUsername(): String? {
+        repeat(4) {
+            if (hasLoginCookie()) {
+                fetchMemberUsername()?.let { return it }
+            }
+            try {
+                Thread.sleep(250)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+        }
+        return null
+    }
+
+    private fun fetchMemberUsername(): String? {
+        val request = Request.Builder()
+            .url("$baseUrl/api/mobile/index.php?version=4&module=login")
+            .headers(headers)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .build()
+        return runCatching {
+            apiClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val text = response.body.string()
+                if (!text.trimStart().startsWith("{")) return@use null
+                val variables = JSONObject(text).optJSONObject("Variables") ?: return@use null
+                val uid = variables.optString("member_uid")
+                if (uid.isEmpty() || uid == "0") return@use null
+                variables.optString("member_username").ifBlank { "已登录" }
+            }
+        }.getOrNull()
+    }
+
+    private fun loginErrorMessage(body: String): String? {
+        val cdata = Regex("<!\\[CDATA\\[(.*?)]]>", RegexOption.DOT_MATCHES_ALL)
+            .find(body)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val document = runCatching { Jsoup.parse(body, baseUrl) }.getOrNull()
+        val direct = document?.selectFirst(".alert_error, .alert_info, #messagetext, .alert_right")
+            ?.text()?.trim().orEmpty()
+        val text = when {
+            direct.isNotBlank() -> direct
+            cdata.isNotBlank() -> Jsoup.parse(cdata).text().trim()
+            else -> ""
+        }
+        val message = text.take(160)
+        if (message.isBlank()) return null
+        if (message.contains("密码错误次数过多") || message.contains("次数过多") || message.contains("15 分钟")) {
+            return "密码错误次数过多，请 15 分钟后再试。"
+        }
+        if (message.contains("验证码") &&
+            (message.contains("错误") || message.contains("不正确") || message.contains("填写"))
+        ) {
+            return "验证码错误，请重新点「账号密码登录」再试。"
+        }
+        val markers = listOf(
+            "登录失败", "密码错误", "账号不存在", "用户不存在", "您还可以尝试",
+            "等待验证", "未激活", "禁止登录", "访问被拒绝",
+        )
+        return if (markers.any { message.contains(it) }) message else null
+    }
+
+    private fun recordLoginStatus(short: String, message: String) {
+        val detail = buildString {
+            append("时间：").append(nowText()).append('\n')
+            append("结果：").append(short)
+            if (message.isNotBlank()) append('\n').append(message)
+        }
+        loginStatusPref = short
+        loginDetailPref = detail
+        Handler(Looper.getMainLooper()).post {
+            loginStatusPreference?.summary = short
+        }
+    }
+
+    private fun loginMessage(): String =
+        if (loginUserPref.isNotBlank() && loginPassPref.isNotBlank()) {
+            "ZodGame：还没有登录。请到插件设置里点「账号密码登录」，输入验证码完成登录。"
+        } else {
+            LOGIN_MESSAGE
+        }
 
     override suspend fun getPopularAnime(page: Int): AnimesPage {
         if (page <= 1) maybeDailySign()
@@ -519,7 +950,7 @@ class ZodGame(
 
         // 登录后的桌面页面一定有退出链接；搜索页不会出现中文「欢迎您」这种依赖用户名的文案。
         if (document.selectFirst("a[href*='action=logout']") == null) {
-            throw Exception(LOGIN_MESSAGE)
+            throw Exception(loginMessage())
         }
 
         // 只检查提示区，避免帖子标题里恰好含有「没有权限」之类的词导致正常搜索被误判。
@@ -537,7 +968,7 @@ class ZodGame(
             throw Exception(NO_ACCESS_MESSAGE)
         }
         if (notice.contains("尚未登录") || notice.contains("请登录")) {
-            throw Exception(LOGIN_MESSAGE)
+            throw Exception(loginMessage())
         }
     }
 
@@ -986,14 +1417,14 @@ class ZodGame(
                         if (hasLoginCookie()) {
                             htmlResponseMessage(it.code, body, contentType, server, apiVersion)
                         } else {
-                            LOGIN_MESSAGE
+                            loginMessage()
                         },
                     )
                 }
 
                 val payload = body.trimStart().parseAs<ApiResponse>(json)
                 if (payload.error == "to_login") {
-                    if (!hasLoginCookie()) throw Exception(LOGIN_MESSAGE)
+                    if (!hasLoginCookie()) throw Exception(loginMessage())
                     // WebView 里的登录 Cookie 还在，说明是站点把短时间内的密集请求临时当成未登录。
                     if (attempt < MAX_API_RETRIES) return@use null
                     throw Exception(RATE_LIMIT_MESSAGE)
@@ -1007,7 +1438,7 @@ class ZodGame(
                         if (text.contains("积分不足") || text.contains("禁言")) {
                             throw BoardUnavailableException(NO_ACCESS_MESSAGE)
                         }
-                        if (text.contains("登录")) throw Exception(LOGIN_MESSAGE)
+                        if (text.contains("登录")) throw Exception(loginMessage())
                         if (text.contains("频繁") || text.contains("稍后")) {
                             throw Exception(RATE_LIMIT_MESSAGE)
                         }
@@ -1414,6 +1845,10 @@ class ZodGame(
         private const val PREF_LAST_SIGN = "last_sign_day"
         private const val PREF_SIGN_STATUS = "sign_status"
         private const val PREF_SIGN_DETAIL = "sign_detail"
+        private const val PREF_LOGIN_USER = "login_user"
+        private const val PREF_LOGIN_PASS = "login_pass"
+        private const val PREF_LOGIN_STATUS = "login_status"
+        private const val PREF_LOGIN_DETAIL = "login_detail"
         private const val FALLBACK_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -1431,7 +1866,8 @@ class ZodGame(
 
         private const val LOGIN_MESSAGE =
             "ZodGame：还没有登录。请点右上角在 WebView 打开 ZodGame 并登录" +
-                "（Cloudflare 验证也在 WebView 里完成，扩展共用登录状态），然后回来刷新。"
+                "（Cloudflare 验证也在 WebView 里完成，扩展共用登录状态），" +
+                "或在插件设置里填账号密码后点「账号密码登录」，然后回来刷新。"
         private const val CLOUDFLARE_MESSAGE =
             "ZodGame：接口请求被 Cloudflare 拦住，请先在 Aniyomi 的 WebView 打开 ZodGame 完成验证，再回来刷新。"
         private const val RATE_LIMIT_MESSAGE =
