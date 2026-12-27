@@ -895,9 +895,11 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
                 else -> label
             }
 
+            // mpv 走系统 DNS，用不了插件 OkHttp 的自定义 Dns；改走本地回环中转（含 CF 直连）。
+            val rawUrl = if (view.startsWith("//")) "https:$view" else view
             videos.add(
                 Video(
-                    videoUrl = if (view.startsWith("//")) "https:$view" else view,
+                    videoUrl = IwaraLocalProxy.wrap(rawUrl),
                     videoTitle = title,
                     resolution = resolution,
                     headers = videoHeaders,
@@ -1061,7 +1063,8 @@ abstract class Iwara : AnimeHttpSource(), ConfigurableAnimeSource {
         return if (id.isBlank()) {
             null
         } else {
-            "https://files.iwara.tv/image/original/$id/thumbnail-00.jpg"
+            // App 的图片加载器同样走系统 DNS，绕不过 DNS 污染，改走本地回环中转。
+            IwaraLocalProxy.wrap("https://files.iwara.tv/image/original/$id/thumbnail-00.jpg")
         }
     }
 
