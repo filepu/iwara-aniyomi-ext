@@ -27,10 +27,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.Cookie
+import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
+import java.net.InetAddress
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -48,9 +50,23 @@ abstract class Hanime1 :
     override val supportsLatest: Boolean
         get() = true
 
+    /**
+     * 站点在 Cloudflare 后面，系统 DNS 对 hanime1.me 返回的是被污染的假 IP，
+     * 直接连根本到不了服务器。这里把域名固定到一组实测可用的 Cloudflare 边缘 IP，
+     * TCP 直连该 IP，但 TLS SNI 与 HTTP Host 仍为 hanime1.me，由边缘按域名回源。
+     */
     override val client = network.client.newBuilder()
+        .dns(Hanime1Dns)
         .addInterceptor(::checkFiltersInterceptor)
         .build()
+
+    /**
+     * Cloudflare WAF 会拦截非浏览器 UA（curl / okhttp / Python 等一律 403），
+     * 只有完整浏览器 UA 才能拿到正常页面，因此伪装成桌面 Chrome。
+     */
+    override fun headersBuilder() = super.headersBuilder()
+        .set("User-Agent", CHROME_UA)
+        .set("Accept-Language", "zh-CN,zh;q=0.9")
 
     private val preferences by getPreferencesLazy()
 
@@ -391,7 +407,38 @@ abstract class Hanime1 :
 
         const val DEFAULT_QUALITY = "1080P"
 
+        private const val CHROME_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+
         private val REGEX_UPLOAD_DATE = Regex("""\d{4}-\d{2}-\d{2}""")
         private val REGEX_VIDEO_TAG_SUFFIX = Regex(""" \(\d+\)$""")
+    }
+}
+
+/**
+ * 绕过 hanime1.me 的 DNS 污染：系统 DNS 会返回无关网段的假 IP，
+ * 这里对站点域名固定返回一组实测可用的 Cloudflare 边缘 IP。
+ *
+ * 这些 IP 都能以 SNI=hanime1.me 命中站点同一张证书（Cloudflare 按 SNI 回源），
+ * 所以不需要和权威 A 记录完全一致；其它域名（视频/图片 CDN 等）系统 DNS 正常，
+ * 直接回退到 [Dns.SYSTEM]。
+ */
+private object Hanime1Dns : Dns {
+    private val BUILT_IN_HOSTS = listOf("hanime1.me", "www.hanime1.me").associateWith {
+        listOf(
+            "104.26.8.104",
+            "104.26.9.104",
+            "172.67.74.156",
+            "104.19.0.1",
+            "172.64.229.154",
+        )
+    }
+
+    override fun lookup(hostname: String): List<InetAddress> {
+        val ips = BUILT_IN_HOSTS[hostname.lowercase()] ?: return Dns.SYSTEM.lookup(hostname)
+        return ips.map { ip ->
+            InetAddress.getByAddress(hostname, ip.split('.').map { it.toInt().toByte() }.toByteArray())
+        }
     }
 }
