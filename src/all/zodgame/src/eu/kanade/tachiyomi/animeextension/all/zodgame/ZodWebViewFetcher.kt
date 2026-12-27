@@ -12,6 +12,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import keiyoushi.utils.applicationContext
 import kotlinx.coroutines.CompletableDeferred
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -47,6 +48,20 @@ internal class ZodWebViewFetcher(
     private var webView: WebView? = null
 
     private val bridge = Bridge(pending)
+
+    /**
+     * 先尝试同源 fetch；如果 fetch 仍被挑战，再用 WebView 顶层导航打开同一个接口。
+     * 顶层导航会像普通浏览一样执行 Cloudflare 的 JS 挑战，成功后页面正文就是 JSON。
+     */
+    suspend fun fetchJson(url: String, timeoutMs: Long = DEFAULT_TIMEOUT_MS): String? {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        val fetchBudget = minOf(8_000L, timeoutMs / 3)
+        val fetched = fetch(url, fetchBudget)
+        if (fetched != null && fetched.trimStart().startsWith("{")) return fetched
+        val remaining = deadline - SystemClock.elapsedRealtime()
+        if (remaining <= 0) return fetched
+        return fetchDocument(url, remaining)
+    }
 
     suspend fun fetch(url: String, timeoutMs: Long = DEFAULT_TIMEOUT_MS): String? = mutex.withLock {
         val deadline = SystemClock.elapsedRealtime() + timeoutMs
@@ -93,7 +108,11 @@ internal class ZodWebViewFetcher(
             if (view == null) {
                 pending.remove(id)?.completeExceptionally(IllegalStateException("WebView 不可用"))
             } else {
-                view.evaluateJavascript(script, null)
+                try {
+                    view.evaluateJavascript(script, null)
+                } catch (e: Throwable) {
+                    pending.remove(id)?.completeExceptionally(e)
+                }
             }
         }
         return try {
@@ -101,6 +120,73 @@ internal class ZodWebViewFetcher(
         } finally {
             pending.remove(id)
         }
+    }
+
+    private suspend fun fetchDocument(url: String, timeoutMs: Long): String? = mutex.withLock {
+        ensureWebView()
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var last: String? = null
+        mainHandler.post {
+            try {
+                webView?.loadUrl(url)
+            } catch (_: Throwable) {
+                // 下次循环会超时；这里不让主线程崩溃。
+            }
+        }
+        while (SystemClock.elapsedRealtime() < deadline) {
+            delay(600)
+            val current = currentUrl() ?: continue
+            if (!sameTarget(current, url)) continue
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) break
+            val body = readBodyOnce(minOf(2_000L, remaining))
+            if (body != null) {
+                last = body
+                if (body.trimStart().startsWith("{")) return@withLock body
+            }
+        }
+        last
+    }
+
+    private suspend fun currentUrl(): String? {
+        val deferred = CompletableDeferred<String?>()
+        mainHandler.post { deferred.complete(webView?.url) }
+        return withTimeoutOrNull(1_000L) { deferred.await() }
+    }
+
+    private suspend fun readBodyOnce(timeoutMs: Long): String? {
+        val id = nextId.incrementAndGet().toString()
+        val deferred = CompletableDeferred<String>()
+        pending[id] = deferred
+        val script = "(function(){var b='';try{b=document.body?document.body.innerText:'';}catch(e){}" +
+            BRIDGE_NAME + ".onResult(" + JSONObject.quote(id) + ",b);})();"
+        mainHandler.post {
+            val view = webView
+            if (view == null) {
+                pending.remove(id)?.completeExceptionally(IllegalStateException("WebView 不可用"))
+            } else {
+                try {
+                    view.evaluateJavascript(script, null)
+                } catch (e: Throwable) {
+                    pending.remove(id)?.completeExceptionally(e)
+                }
+            }
+        }
+        return try {
+            withTimeoutOrNull(timeoutMs) { deferred.await() }
+        } finally {
+            pending.remove(id)
+        }
+    }
+
+    private fun sameTarget(current: String, target: String): Boolean {
+        val c = runCatching { current.toHttpUrl() }.getOrNull() ?: return false
+        val t = runCatching { target.toHttpUrl() }.getOrNull() ?: return false
+        return c.host.equals(t.host, ignoreCase = true) &&
+            c.encodedPath == t.encodedPath &&
+            c.queryParameter("module") == t.queryParameter("module") &&
+            c.queryParameter("tid") == t.queryParameter("tid") &&
+            c.queryParameter("version") == t.queryParameter("version")
     }
 
     private suspend fun ensureWebView() {

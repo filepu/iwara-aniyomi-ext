@@ -1428,6 +1428,7 @@ class ZodGame(
     private suspend fun getApi(url: String): ApiVariables {
         var attempt = 0
         var webViewTried = false
+        var webViewNote: String? = null
         while (true) {
             val response = apiClient.get(
                 url,
@@ -1459,10 +1460,13 @@ class ZodGame(
                     val fallbackUrl = runCatching {
                         url.toHttpUrl().newBuilder().setQueryParameter("version", version).build().toString()
                     }.getOrDefault(url)
-                    val webBody = fetchViaWebView(
+                    val webBody = fetchJsonViaWebView(
                         fallbackUrl,
                         if (versions.size > 1) 15_000L else 25_000L,
                     )
+                    if (webBody != null) {
+                        webViewNote = webBody.replace(Regex("\\s+"), " ").trim().take(60)
+                    }
                     if (webBody != null && webBody.trimStart().startsWith("{")) {
                         body = webBody
                         fromWebView = true
@@ -1473,12 +1477,18 @@ class ZodGame(
 
             if (!fromWebView) {
                 if (!response.isSuccessful) {
-                    if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(code))
+                    if (challenged || looksLikeChallenge(body)) {
+                        throw Exception(
+                            withWebViewNote(cloudflareMessage(code), webViewTried, webViewNote),
+                        )
+                    }
                     if (code == 429) throw Exception(RATE_LIMIT_MESSAGE)
                     if (body.isBlank()) throw Exception("ZodGame：接口 HTTP $code（空响应）")
                     throw Exception(htmlResponseMessage(code, body, contentType, server, apiVersion))
                 }
-                if (challenged || looksLikeChallenge(body)) throw Exception(cloudflareMessage(code))
+                if (challenged || looksLikeChallenge(body)) {
+                    throw Exception(withWebViewNote(cloudflareMessage(code), webViewTried, webViewNote))
+                }
                 if (!body.trimStart().startsWith("{")) {
                     // 还有登录 Cookie 时，网页响应更可能是站点临时限制/会话失效，而不是从未登录。
                     // 已经自动降级过 v1 就不再重复请求，避免越试越久。
@@ -1487,13 +1497,12 @@ class ZodGame(
                         delay(if (attempt == 1) 500 else 1_000)
                         continue
                     }
-                    throw Exception(
-                        if (hasLoginCookie()) {
-                            htmlResponseMessage(code, body, contentType, server, apiVersion)
-                        } else {
-                            loginMessage()
-                        },
-                    )
+                    val baseMessage = if (hasLoginCookie()) {
+                        htmlResponseMessage(code, body, contentType, server, apiVersion)
+                    } else {
+                        loginMessage()
+                    }
+                    throw Exception(withWebViewNote(baseMessage, webViewTried, webViewNote))
                 }
             }
 
@@ -1538,6 +1547,13 @@ class ZodGame(
         }
     }
 
+    private fun withWebViewNote(message: String, tried: Boolean, note: String?): String =
+        if (!tried) {
+            message
+        } else {
+            message + (note?.let { "（WebView 返回：$it）" } ?: "（WebView 没有返回数据）")
+        }
+
     private suspend fun fetchViaWebView(url: String, timeoutMs: Long = 25_000L): String? = try {
         webViewFetcher.fetch(url, timeoutMs)
     } catch (e: CancellationException) {
@@ -1546,8 +1562,16 @@ class ZodGame(
         null
     }
 
+    private suspend fun fetchJsonViaWebView(url: String, timeoutMs: Long = 25_000L): String? = try {
+        webViewFetcher.fetchJson(url, timeoutMs)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        null
+    }
+
     private fun fetchViaWebViewBlocking(url: String, timeoutMs: Long): String? = runCatching {
-        runBlocking { webViewFetcher.fetch(url, timeoutMs) }
+        runBlocking { webViewFetcher.fetchJson(url, timeoutMs) }
     }.getOrNull()
 
     private fun cloudflareMessage(code: Int? = null): String =
