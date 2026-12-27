@@ -57,6 +57,9 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.CacheControl
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -1293,7 +1296,8 @@ class ZodGame(
         if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime, episodes)
 
         val id = tidOf(anime.url)
-        val variables = getApi(threadApiUrl(id))
+        // 优先读电脑版帖子页；移动 API 只在电脑版解析失败时兜底。
+        val variables = getDesktopThread(id) ?: getApi(threadApiUrl(id))
         val thread = variables.thread
             ?: throw Exception("ZodGame：帖子不存在，或当前账号无权查看。")
         val firstPost = variables.postlist.firstOrNull { it.first == "1" }
@@ -1315,6 +1319,122 @@ class ZodGame(
             episodes
         }
         return SAnimeUpdate(newAnime, newEpisodes)
+    }
+
+    /**
+     * 电脑版帖子页（Discuz 桌面模板）。电脑网页没有 JSON 接口，这里解析首帖 HTML；
+     * 解析不到时返回 null，让调用方退回移动 API。
+     */
+    private suspend fun getDesktopThread(id: String): ApiVariables? {
+        val url = "$baseUrl/forum.php?mod=viewthread&tid=$id&mobile=no"
+        val html = fetchHtmlViaWebView(url) { body ->
+            body.contains("postmessage_") ||
+                body.contains("thread_subject") ||
+                body.contains("class=\"t_f\"") ||
+                body.contains("class='t_f'")
+        } ?: return null
+        if (looksLikeChallenge(html)) return null
+        val document = Jsoup.parse(html, baseUrl)
+        if (isChallengePage(document)) return null
+        if (document.selectFirst("a[href*='action=logout']") == null) return null
+        val content = document.selectFirst("td.t_f") ?: return null
+        if (content.html().isBlank()) return null
+        val subject = document.selectFirst("#thread_subject")?.text()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: document.title().substringBefore(" - ").trim().takeIf { it.isNotEmpty() }
+            ?: return null
+        val author = document.selectFirst(".authi a.xw1")?.text()?.trim()?.takeIf { it.isNotEmpty() }
+        val dateText = document.selectFirst(".authi em")?.text().orEmpty()
+        val dateline = parseDesktopDate(dateText)
+        val attachments = parseDesktopAttachments(document)
+        val attachmentsJson = buildJsonArray {
+            for (attachment in attachments) {
+                add(
+                    buildJsonObject {
+                        attachment.aid?.let { put("aid", it) }
+                        attachment.filename?.let { put("filename", it) }
+                        attachment.attachment?.let { put("attachment", it) }
+                        attachment.url?.let { put("url", it) }
+                        attachment.isimage?.let { put("isimage", it) }
+                        attachment.attachsize?.let { put("attachsize", it) }
+                        attachment.price?.let { put("price", it) }
+                        attachment.payed?.let { put("payed", it) }
+                    },
+                )
+            }
+        }
+        val post = ApiPost(
+            pid = content.id().removePrefix("postmessage_").takeIf { it.isNotEmpty() },
+            first = "1",
+            author = author,
+            message = content.html(),
+            dbdateline = dateline,
+            attachments = attachmentsJson,
+        )
+        val thread = ApiThread(
+            tid = id,
+            subject = subject,
+            author = author,
+            dateline = dateline,
+            fid = document.selectFirst("input[name=fid]")?.attr("value")?.takeIf { it.isNotBlank() },
+        )
+        val boardName = document.selectFirst("#pt .xs2 a, .bm .xs2 a")?.text()?.trim()?.takeIf { it.isNotEmpty() }
+        return ApiVariables(
+            readaccess = "0",
+            forum = boardName?.let { ApiForum(name = it) },
+            thread = thread,
+            postlist = listOf(post),
+        )
+    }
+
+    private fun parseDesktopDate(text: String): String? {
+        val match = Regex("(\\d{4})-(\\d{1,2})-(\\d{1,2})(?:\\s+(\\d{1,2}):(\\d{2}))?")
+            .find(text) ?: return null
+        val day = "${match.groupValues[1]}-${match.groupValues[2].padStart(2, '0')}-" +
+            match.groupValues[3].padStart(2, '0')
+        val time = if (match.groupValues[4].isNotEmpty()) {
+            "${match.groupValues[4].padStart(2, '0')}:${match.groupValues[5]}"
+        } else {
+            "00:00"
+        }
+        val format = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+        format.timeZone = TimeZone.getTimeZone("Asia/Shanghai")
+        val millis = runCatching { format.parse("$day $time")?.time }.getOrNull() ?: return null
+        return (millis / 1000).toString()
+    }
+
+    private fun parseDesktopAttachments(document: Document): List<ApiAttachment> {
+        val result = ArrayList<ApiAttachment>()
+        for (block in document.select("dl.tattl, div.tattl")) {
+            val link = block.selectFirst("a[href*=mod=attachment], a[href*=attachment]") ?: continue
+            val href = link.absUrl("href").ifBlank { link.attr("href") }
+            if (href.isBlank()) continue
+            val filename = link.text().trim().ifBlank { link.attr("title").trim() }
+            val aid = Regex("[?&]aid=(\\d+)").find(href)?.groupValues?.getOrNull(1)
+            val info = block.selectFirst("dd")?.text().orEmpty()
+            val size = Regex("\\d+(?:\\.\\d+)?\\s*(?:KB|MB|GB|B)", RegexOption.IGNORE_CASE)
+                .find(info)?.value
+            val price = if (info.contains("售价") || info.contains("价格")) {
+                Regex("(\\d+)").find(info)?.groupValues?.getOrNull(1)
+            } else {
+                null
+            }
+            val payed = if (info.contains("已购买")) "1" else null
+            val ext = filename.substringAfterLast('.', "").lowercase(Locale.US)
+            val isimage = if (ext in IMAGE_EXTENSIONS) "1" else "0"
+            result.add(
+                ApiAttachment(
+                    aid = aid,
+                    filename = filename.takeIf { it.isNotEmpty() },
+                    attachment = href,
+                    url = baseUrl,
+                    isimage = isimage,
+                    attachsize = size,
+                    price = price,
+                    payed = payed,
+                ),
+            )
+        }
+        return result
     }
 
     private fun buildThreadAnime(
@@ -1556,6 +1676,18 @@ class ZodGame(
 
     private suspend fun fetchViaWebView(url: String, timeoutMs: Long = 25_000L): String? = try {
         webViewFetcher.fetch(url, timeoutMs)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        null
+    }
+
+    private suspend fun fetchHtmlViaWebView(
+        url: String,
+        timeoutMs: Long = 20_000L,
+        ready: (String) -> Boolean,
+    ): String? = try {
+        webViewFetcher.fetchHtml(url, timeoutMs, ready)
     } catch (e: CancellationException) {
         throw e
     } catch (_: Throwable) {
@@ -1994,6 +2126,7 @@ class ZodGame(
             "ZodGame：访问太快，站点临时把接口请求当成未登录。请等一会儿再刷新；" +
                 "如果一直这样，请在 WebView 重新登录。"
         private const val MAX_API_RETRIES = 2
+        private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "avif")
         private const val NO_ACCESS_MESSAGE =
             "ZodGame：当前账号等级不足（资源区通常需要 Lv.2）或处于禁言状态。"
 

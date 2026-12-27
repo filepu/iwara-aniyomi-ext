@@ -63,6 +63,42 @@ internal class ZodWebViewFetcher(
         return fetchDocument(url, remaining)
     }
 
+    /**
+     * 顶层导航打开一个 HTML 页面，等页面真正出现 [ready] 里的内容后返回完整 outerHTML。
+     * 用于电脑版帖子页（Discuz 桌面模板），避免依赖移动 API。
+     */
+    suspend fun fetchHtml(
+        url: String,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+        ready: (String) -> Boolean,
+    ): String? = mutex.withLock {
+        ensureWebView()
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var last: String? = null
+        mainHandler.post {
+            try {
+                webView?.loadUrl(url)
+            } catch (_: Throwable) {
+                // 下次循环会超时。
+            }
+        }
+        while (SystemClock.elapsedRealtime() < deadline) {
+            delay(600)
+            val current = currentUrl() ?: continue
+            if (!sameTarget(current, url)) continue
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) break
+            val html = readHtmlOnce(minOf(3_000L, remaining))
+            if (html != null) {
+                last = html
+                if (!isChallenge(html) && (ready(html) || html.contains("action=login"))) {
+                    return@withLock html
+                }
+            }
+        }
+        last
+    }
+
     suspend fun fetch(url: String, timeoutMs: Long = DEFAULT_TIMEOUT_MS): String? = mutex.withLock {
         val deadline = SystemClock.elapsedRealtime() + timeoutMs
         var last: String? = null
@@ -154,6 +190,31 @@ internal class ZodWebViewFetcher(
         return withTimeoutOrNull(1_000L) { deferred.await() }
     }
 
+    private suspend fun readHtmlOnce(timeoutMs: Long): String? {
+        val id = nextId.incrementAndGet().toString()
+        val deferred = CompletableDeferred<String>()
+        pending[id] = deferred
+        val script = "(function(){var h='';try{h=document.documentElement?document.documentElement.outerHTML:'';}" +
+            "catch(e){}" + BRIDGE_NAME + ".onResult(" + JSONObject.quote(id) + ",h);})();"
+        mainHandler.post {
+            val view = webView
+            if (view == null) {
+                pending.remove(id)?.completeExceptionally(IllegalStateException("WebView 不可用"))
+            } else {
+                try {
+                    view.evaluateJavascript(script, null)
+                } catch (e: Throwable) {
+                    pending.remove(id)?.completeExceptionally(e)
+                }
+            }
+        }
+        return try {
+            withTimeoutOrNull(timeoutMs) { deferred.await() }
+        } finally {
+            pending.remove(id)
+        }
+    }
+
     private suspend fun readBodyOnce(timeoutMs: Long): String? {
         val id = nextId.incrementAndGet().toString()
         val deferred = CompletableDeferred<String>()
@@ -206,6 +267,7 @@ internal class ZodWebViewFetcher(
             databaseEnabled = true
             userAgentString = userAgent
             cacheMode = WebSettings.LOAD_DEFAULT
+            blockNetworkImage = true
         }
         runCatching {
             CookieManager.getInstance().apply {
