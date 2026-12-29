@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "Rule34"
-    versionCode = 2
+    versionCode = 3
     contentWarning = ContentWarning.NSFW
     libVersion = "16"
 

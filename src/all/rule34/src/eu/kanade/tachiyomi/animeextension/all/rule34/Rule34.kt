@@ -56,6 +56,7 @@ class Rule34(
     private val preferences by getPreferencesLazy()
     private val userIdPref by preferences.delegate(PREF_USER_ID, "")
     private val apiKeyPref by preferences.delegate(PREF_API_KEY, "")
+    private val blockedTagsPref by preferences.delegate(PREF_BLOCKED_TAGS, DEFAULT_BLOCKED_TAGS)
 
     // ============================== 设置 ==============================
 
@@ -82,6 +83,30 @@ class Rule34(
             title = "api_key",
             summary = "API 密钥，来自 rule34.xxx 的 Options → API Keys",
             dialogMessage = "整段复制 api_key（大小写敏感，不要带空格）",
+        )
+        screen.addPreference(
+            Preference(screen.context).apply {
+                title = "屏蔽标签说明"
+                summary = "列表、热门、搜索都会自动排除下面填的标签（接口 -标签 + 本地再过滤一次）。" +
+                    "用空格或逗号分隔，填纯标签名即可（例如 loli），不要带 - 前缀；留空 = 不屏蔽。"
+            },
+        )
+        screen.addEditTextPreference(
+            key = PREF_BLOCKED_TAGS,
+            default = DEFAULT_BLOCKED_TAGS,
+            title = "屏蔽标签（黑名单）",
+            summary = "常见屏蔽词（默认已填）",
+            getSummary = { raw ->
+                val list = parseBlockedTags(raw)
+                if (list.isEmpty()) {
+                    "未设置（留空 = 不屏蔽）"
+                } else {
+                    val preview = list.take(8).joinToString(" ")
+                    "已启用 ${list.size} 个：$preview${if (list.size > 8) " …" else ""}"
+                }
+            },
+            dialogMessage = "空格或逗号分隔；填标签名，不要带 - 前缀；留空表示不屏蔽。\n" +
+                "默认：$DEFAULT_BLOCKED_TAGS",
         )
     }
 
@@ -113,14 +138,35 @@ class Rule34(
         AnimeFilter.Header(
             "需要在插件设置里填写 rule34.xxx 的 user_id 和 api_key（Options → API Keys），否则接口返回 Missing authentication。",
         ),
+        AnimeFilter.Header(
+            "列表 / 热门 / 搜索都会自动排除插件设置里的「屏蔽标签（黑名单）」，默认已填一批常见屏蔽词，可在设置里增删或清空。",
+        ),
         SortFilter(),
         RatingFilter(),
     )
 
     private suspend fun fetchList(page: Int, tags: String): AnimesPage {
-        val posts = fetchPosts(page, tags)
-        return AnimesPage(posts.map { it.toSAnime() }, posts.size >= PAGE_SIZE)
+        val blocked = blockedTags()
+        val excluded = blocked.joinToString(" ") { "-$it" }
+        val queryTags = listOf(tags, excluded).filter { it.isNotBlank() }.joinToString(" ")
+        val raw = fetchPosts(page, queryTags)
+        // 站点对个别 -标签 会放行（实测 -bestiality 仍返回带该标签的帖子），本地再按标签精确过滤一次兜底。
+        val posts = if (blocked.isEmpty()) {
+            raw
+        } else {
+            val blockedSet = blocked.toHashSet()
+            raw.filter { post -> post.tags.none { it.lowercase(Locale.US) in blockedSet } }
+        }
+        return AnimesPage(posts.map { it.toSAnime() }, raw.size >= PAGE_SIZE)
     }
+
+    private fun blockedTags(): List<String> = parseBlockedTags(blockedTagsPref)
+
+    private fun parseBlockedTags(raw: String): List<String> =
+        raw.split(Regex("""[\s,，;；]+"""))
+            .map { it.trim().trimStart('-').lowercase(Locale.US) }
+            .filter { it.isNotEmpty() }
+            .distinct()
 
     // ============================== 详情 / 剧集 ==============================
 
@@ -462,6 +508,12 @@ class Rule34(
         private const val API_URL = "https://api.rule34.xxx/index.php"
         private const val PREF_USER_ID = "user_id"
         private const val PREF_API_KEY = "api_key"
+        private const val PREF_BLOCKED_TAGS = "blocked_tags"
+
+        /** 默认屏蔽：幼态 / 未成年相关、极端血腥或猎奇类。用户可在设置里自行增删，留空即关闭。 */
+        private const val DEFAULT_BLOCKED_TAGS =
+            "loli shota lolicon shotacon child underage toddler infant preteen " +
+                "guro gore scat vore snuff necrophilia bestiality zoophilia watersports vomit amputation"
         private const val PAGE_SIZE = 50
         private const val DESCRIPTION_LIMIT = 6000
         private const val USER_AGENT =
