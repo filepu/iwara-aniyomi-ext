@@ -29,6 +29,7 @@ import keiyoushi.utils.delegate
 import keiyoushi.utils.getPreferencesLazy
 import okhttp3.CookieJar
 import okhttp3.Headers
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONArray
@@ -75,6 +76,13 @@ abstract class MoeFantasy : AnimeHttpSource(), ConfigurableAnimeSource {
     private var signStatusDetailPref by preferences.delegate(PREF_SIGN_DETAIL, "")
 
     private var signStatusPreference: Preference? = null
+
+    /** 直连：系统 DNS 把 www.mhh1.com 指到 HMOECDN 源站（会 302 /sign 拦截），改走 Cloudflare 边缘；rawClient 由 client 派生，自动继承。 */
+    override val client: OkHttpClient by lazy {
+        network.client.newBuilder()
+            .dns(MoeFantasyDns)
+            .build()
+    }
 
     /** 手填 Cookie 和 CookieManager 的整段 Cookie 直接作为请求头发送，避免被 CookieJar 覆盖。 */
     private val rawClient by lazy {

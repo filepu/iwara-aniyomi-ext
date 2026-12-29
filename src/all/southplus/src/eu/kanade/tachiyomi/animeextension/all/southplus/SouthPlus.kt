@@ -69,6 +69,9 @@ class SouthPlus(
             .getOrDefault(FALLBACK_USER_AGENT)
     }
 
+    /** 直连：系统 DNS 对 south-plus.net 返回被污染的假 IP，统一改为 Cloudflare 边缘（imageClient 由 client 派生，自动继承）。 */
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = dns(SouthPlusDns)
+
     /** 图片代理单独用较短超时，避免一个慢封面长时间占着加载状态。 */
     private val imageClient: OkHttpClient by lazy {
         client.newBuilder()
