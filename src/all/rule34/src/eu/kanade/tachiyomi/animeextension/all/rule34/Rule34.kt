@@ -22,6 +22,7 @@ import okhttp3.CacheControl
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
@@ -372,7 +373,7 @@ class Rule34(
         return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(parsed.time))
     }
 
-    /** `wimg.rule34.xxx` 会弹 Cloudflare 挑战；换成同路径的 `api-cdn.rule34.xxx`（实测原图 / 样图 / 缩略图均 200）。 */
+    /** 媒体地址统一成同路径的 `api-cdn.rule34.xxx`（api-cdn 直接提供原图 / 缩略图 / 样图；回环中转会按 SNI 策略回源）。 */
     private fun cdnUrl(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
@@ -381,9 +382,16 @@ class Rule34(
             trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substring(7)
             else -> trimmed
         }
-        return absolute
-            .replace("://wimg.rule34.xxx/", "://api-cdn.rule34.xxx/")
-            .replace("://www.rule34.xxx/", "://api-cdn.rule34.xxx/")
+        val url = absolute.toHttpUrlOrNull() ?: return absolute
+        val host = url.host.lowercase(Locale.US)
+        if (host != "wimg.rule34.xxx" && host != "api-cdn.rule34.xxx" && host != "www.rule34.xxx") {
+            return absolute
+        }
+        return url.newBuilder()
+            .scheme("https")
+            .host("api-cdn.rule34.xxx")
+            .build()
+            .toString()
     }
 
     private fun postPath(id: Long): String = "/index.php?page=post&s=view&id=$id"

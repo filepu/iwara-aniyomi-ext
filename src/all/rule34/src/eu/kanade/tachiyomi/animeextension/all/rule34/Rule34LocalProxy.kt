@@ -1,8 +1,10 @@
 package eu.kanade.tachiyomi.animeextension.all.rule34
 
 import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -154,16 +156,7 @@ internal object Rule34LocalProxy {
                 ?.trim()
                 .orEmpty()
 
-            val builder = Request.Builder()
-                .url(original)
-                .header("User-Agent", UPSTREAM_UA)
-                .header("Accept", "*/*")
-                .header("Accept-Encoding", "identity")
-                .header("Referer", "https://rule34.xxx/")
-            if (range.isNotEmpty()) builder.header("Range", range)
-            val request = builder.method(method, null).build()
-
-            upstream.newCall(request).execute().use { response ->
+            openUpstream(original, method, range).use { response ->
                 val out = client.getOutputStream()
                 out.write(buildResponseHead(response.code, response.headers).toByteArray(Charsets.ISO_8859_1))
                 out.flush()
@@ -180,6 +173,59 @@ internal object Rule34LocalProxy {
         } finally {
             runCatching { client.close() }
         }
+    }
+
+    /**
+     * 回源媒体（原图 / 缩略图 / 样图 / 视频）。
+     *
+     * 直连实测：`api-cdn.rule34.xxx` 的 SNI 与 `wimg.rule34.xxx` 的 SNI 都会按 IP 间歇性被丢弃，
+     * 只有 `api.rule34.xxx` 的 SNI 最稳；但同属 rule34.xxx 这一个 Cloudflare zone，
+     * 用 SNI=api.rule34.xxx 配 `Host: api-cdn.rule34.xxx` 可以回源到 api-cdn 的图片服务器（实测 200）。
+     * 所以按下列顺序逐个尝试，拿到 2xx 且不是 HTML 就返回：
+     *  1. `https://api.rule34.xxx<path>` + `Host: api-cdn.rule34.xxx`（同区前置，主力）
+     *  2. `https://wimg.rule34.xxx<path>`（住宅 IP 直连实测 200、无挑战）
+     *  3. `https://api-cdn.rule34.xxx<path>`（SNI 未被干扰时最直接）
+     */
+    private fun openUpstream(original: String, method: String, range: String): Response {
+        val parsed = original.toHttpUrlOrNull() ?: throw IllegalArgumentException("bad url")
+        val pathAndQuery = parsed.encodedPath + (parsed.encodedQuery?.let { "?$it" } ?: "")
+        val candidates = if (parsed.host.endsWith("rule34.xxx", ignoreCase = true)) {
+            listOf(
+                "https://api.rule34.xxx$pathAndQuery" to "api-cdn.rule34.xxx",
+                "https://wimg.rule34.xxx$pathAndQuery" to null,
+                "https://api-cdn.rule34.xxx$pathAndQuery" to null,
+            )
+        } else {
+            listOf(original to null)
+        }
+
+        var last: Response? = null
+        for ((target, hostHeader) in candidates) {
+            val builder = Request.Builder()
+                .url(target)
+                .header("User-Agent", UPSTREAM_UA)
+                .header("Accept", "*/*")
+                .header("Accept-Encoding", "identity")
+                .header("Referer", "https://rule34.xxx/")
+            if (hostHeader != null) builder.header("Host", hostHeader)
+            if (range.isNotEmpty()) builder.header("Range", range)
+            val response = try {
+                upstream.newCall(builder.method(method, null).build()).execute()
+            } catch (_: Exception) {
+                null
+            } ?: continue
+
+            val code = response.code
+            val contentType = response.header("Content-Type").orEmpty().lowercase(Locale.US)
+            val usable = (code in 200..299 && !contentType.startsWith("text/html")) || code == 304 || code == 416
+            if (usable) {
+                last?.close()
+                return response
+            }
+            last?.close()
+            last = response
+        }
+        return last ?: throw java.io.IOException("rule34 upstream failed")
     }
 
     private fun buildResponseHead(code: Int, headers: Headers): String = buildString {
