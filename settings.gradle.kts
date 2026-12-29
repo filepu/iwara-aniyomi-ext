@@ -52,6 +52,7 @@ loadIndividualExtension("all", "pawchive")
 loadIndividualExtension("all", "kknow")
 loadIndividualExtension("all", "jiushengku")
 loadIndividualExtension("all", "bepisdb")
+loadIndividualExtension("all", "rule34")
 
 /**
  * ===================================== COMMON CONFIGURATION ======================================
