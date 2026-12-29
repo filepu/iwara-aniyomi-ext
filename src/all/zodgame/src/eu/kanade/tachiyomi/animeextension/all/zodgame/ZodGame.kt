@@ -68,6 +68,7 @@ import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -150,7 +151,11 @@ class ZodGame(
             .build()
     }
 
-    /** 帖子接口缓存 + 限速，避免封面和详情重复请求，也避免短时间请求过多被站点临时当成未登录。 */
+    /**
+     * 直连：系统 DNS 对 zodgame.xyz 返回被污染的假 IP，改用 Cloudflare 边缘；
+     * CF 边缘对 HTTP/2 一律弹 `Just a moment...` 挑战、对 HTTP/1.1 放行（实测 200 JSON），
+     * 所以这里限制协议为 HTTP/1.1。imageClient / apiClient 由 client 派生，自动继承。
+     */
     override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder =
         addInterceptor(ZodThreadApiInterceptor(baseUrl, ::authCookie))
             .addInterceptor { chain ->
@@ -171,6 +176,8 @@ class ZodGame(
                     it.encodedPath == "/api/mobile/index.php" &&
                     it.queryParameter("module") != "viewthread"
             }
+            .dns(ZodDns)
+            .protocols(listOf(Protocol.HTTP_1_1))
 
     /**
      * OkHttp 自带的 CookieJar 会重新拼 Cookie 头，可能和 WebView 实际发送的不完全一致。
