@@ -204,6 +204,23 @@
     ]
   },
   {
+    "name": "Aniyomi: Rule34",
+    "pkg": "eu.kanade.tachiyomi.animeextension.all.rule34",
+    "apk": "aniyomi-all.rule34-v16.1.apk",
+    "lang": "all",
+    "code": 1,
+    "version": "16.1",
+    "nsfw": 1,
+    "sources": [
+      {
+        "name": "Rule34",
+        "lang": "en",
+        "id": "2864858952411684148",
+        "baseUrl": "https://rule34.xxx"
+      }
+    ]
+  },
+  {
     "name": "Aniyomi: SouthPlus",
     "pkg": "eu.kanade.tachiyomi.animeextension.all.southplus",
     "apk": "aniyomi-all.southplus-v16.10.apk",
